@@ -38,6 +38,7 @@ pub enum DurableStateKind {
     FsActivation = 4,
     ClientRollback = 5,
     FsLazyRevision = 6,
+    ClientAcceptedRevision = 7,
 }
 
 impl DurableStateKind {

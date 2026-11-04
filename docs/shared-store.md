@@ -1,0 +1,89 @@
+# Shared persistent store
+
+`distd_store` is an activation-independent, single-owner CAS. Multiple adapters
+share one `Store` in a process. An OS lock rejects a second owner of the same
+directory. Its redb database uses a 32 MiB page cache and atomic transactions.
+
+## Identities and compatibility
+
+The existing distd wire protocol, chunker, signed statements and persisted
+objects keep their original identities. New content uses explicitly typed
+addresses: `blake3-v1`, `distd-tree-v1`, `uxp-file-node-v1` and
+`uxp-dir-node-v1`. A plain chunk digest is never interpreted as a legacy tree
+digest. Typed aliases share one physical plain-BLAKE3 payload without sharing
+authorization. File plans contain separate flat BLAKE3 and canonical UXP CID fields.
+
+Canonical `cdc-v1` and `fixed64k-v1` chunking and UXP node validation come from
+the source snapshot in `vendor/uxp-store`, whose provenance records the exact
+upstream revision. Its original content-identity conformance vectors are run
+locally. Snix directory metadata remains independent of UXP names and mtimes.
+
+## Storage lifetime
+
+`Store::stage` creates an upload scope. `Stage::ingest` streams data through a
+1 MiB window, stores verified chunks and canonical file nodes, and returns a
+file plan. `Stage::reference` supports metadata-only lazy generations.
+`Stage::publish` atomically publishes immutable references and switches the
+named namespace. Publication never activates files on the host filesystem.
+
+Published generations are retained by default. `Store::retain(id, false)` makes
+a superseded generation eligible for collection; current namespace roots and
+live `Generation` reader/mount handles still protect it. GC is transactional
+and considers all consumers, uploads and durable generation dependencies. A normal upload drop aborts staging.
+After a process crash, `uploads` lists interrupted scopes for explicit recovery
+or `abandon_upload`; they are conservatively retained until abandoned.
+
+Every read checks reachability before consulting the cache, then verifies the
+stored content digest. This is a local scope boundary, not network
+authorization. Protocol adapters must still check publisher admission or UXP
+capabilities. `materialize` creates a private verified copy, so mutable clients
+cannot change CAS bytes through hard links. Its returned FD is not a kernel
+passthrough registration or a promise of filesystem-level immutability.
+
+## Revision-bound lazy client
+
+`AuthenticatedSession::accept_lazy` authenticates current metadata, records the
+normal durable rollback watermark, saves a private admission record, and
+publishes a payload-free generation. `resume_lazy` restores a retained exact
+generation after restart and rechecks publisher trust and its signature.
+
+`LazyRevision::open_file` prepares a file index once. Reads fetch only intersected
+chunks, verify them and cache them persistently. Four concurrent transfers and
+64 coalescing locks bound active work; cancellation releases locks and permits.
+Each read is capped at 4 MiB. Warm reads still require a valid admitted handle.
+
+Reads from accepted A request A's explicit version even after accepting B.
+They compare the returned manifest to the exact admitted response; they do not
+propose A as a new release or lower the watermark. The V1 protocol still sends
+a manifest and possession bitfield for each miss, so their wire/decoding cost
+remains, although tree and signature verification is not repeated per chunk.
+
+## Validation and remaining integration
+
+`cargo test -p distd_store -p uxp-store` covers large legacy/plain digest
+separation, canonical chunking, UXP conformance vectors, persistent scoped
+reads, restart, upload cancellation, current/reader pins and GC.
+The distd-snix QUIC suite adds cold A, advance B, uncached reads from A,
+restart, coalescing and failure/retry acceptance tests.
+
+## UXP STORE service boundary
+
+`distd_store::uxp::Service` implements HAVE, GET and staged PUT. It checks typed
+reachability, canonical node trees and chunk boundaries, bounded deterministic
+CBOR, continuation offsets, possession fields and independent bounded zstd
+frames. GET is drained one chunk at a time. PUT requires offer/ready, data,
+explicit end and sender FIN. Only a subsequent authorized `commit` switches a
+namespace. Unknown fields, malformed selectors, truncated streams and revoked
+handles fail closed. Upload scopes never consult unrelated global possession.
+
+The caller must supply an `Authorizer` tied to its authenticated session;
+there is no default grant. It must check store/read/write capability operations,
+expiry, revocation, quotas and full subtree scope on each call. Commit must also
+check CREATE/WSTAT destination authority and sealing. `uxp::transport::serve`
+adapts one already-authenticated request stream with negotiated `mms`; it does
+not implement HELLO, ATTACH, TLS or capability-token cryptography. Those owning
+UXP crates are still stubs in the source checkout.
+
+The native Snix backend and Linux mount integration are separate integration
+steps. These APIs alone do not claim a mounted Snix filesystem, a deployed UXP
+network service or FUSE passthrough.

@@ -35,6 +35,7 @@ use distd_core::{
     version::VERSION,
 };
 
+pub(crate) mod accepted;
 mod quic;
 
 use quic::{QuicSyncSession, QuicTransportClient};

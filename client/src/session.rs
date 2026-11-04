@@ -53,7 +53,9 @@ impl BlobChunkSource for AuthenticatedRevision {
 /// Owns a production Client with private storage and no background fetch task.
 /// Each download refreshes the catalog, then binds to that exact snapshot.
 pub struct AuthenticatedSession {
-    client: Client<FsStorage>,
+    pub(crate) accepted_directory: PathBuf,
+    pub(crate) lazy_limits: Arc<crate::lazy::Limits>,
+    pub(crate) client: Client<FsStorage>,
     // Prevent separate embedded sessions/processes from racing the same disk
     // state or activation tree. OS locks release even on a crashed process.
     _state_lease: std::fs::File,
@@ -81,6 +83,7 @@ impl AuthenticatedSession {
             return Err(ClientError::InsecureSession);
         }
         let root = PathBuf::from(&settings.fsstorage.root);
+        let accepted_directory = state_directory.join("accepted-v1");
         let (storage, state, state_lease, content_lease) = tokio::task::spawn_blocking(move || {
             std::fs::create_dir_all(&state_directory)?;
             std::fs::create_dir_all(&root)?;
@@ -96,6 +99,8 @@ impl AuthenticatedSession {
         })
         .await??;
         Ok(Self {
+            accepted_directory,
+            lazy_limits: Arc::new(crate::lazy::Limits::new()),
             client: Client::new(storage, settings, state).await?,
             _state_lease: state_lease,
             _content_lease: content_lease,

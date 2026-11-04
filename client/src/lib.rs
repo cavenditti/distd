@@ -3,6 +3,7 @@
 
 pub mod client;
 pub mod error;
+pub mod lazy;
 pub mod persistence;
 pub mod publisher;
 pub mod rollback;

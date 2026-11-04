@@ -1,0 +1,18 @@
+[package]
+name = "distd_store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+[dependencies]
+distd_core = { path = "../core" }
+uxp-store = { path = "../vendor/uxp-store" }
+blake3.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+redb.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+zstd.workspace = true
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,16 @@
+[package]
+name = "uxp-store"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+[features]
+default = ["std"]
+std = ["blake3/std", "thiserror/std", "unicode-normalization/std"]
+[dependencies]
+blake3 = { version = "1.8", default-features = false }
+thiserror = { version = "2", default-features = false }
+unicode-normalization = { version = "0.1", default-features = false }
+
+[dev-dependencies]
+serde_json = { version = "1", features = ["preserve_order"] }
