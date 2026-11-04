@@ -251,3 +251,66 @@ fn premature_fin_incomplete_upload_and_unknown_fields_never_publish() {
     );
     assert!(store.current("uxp/user/file").unwrap().is_none());
 }
+
+#[tokio::test]
+async fn framed_get_streams_more_than_sixteen_chunks_and_rejects_oversized_frame() {
+    use distd_store::uxp::transport::{read_message, serve, write_message};
+    use tokio::io::{split, AsyncWriteExt};
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path()).unwrap();
+    let mut data = vec![0; 23 * 65536 + 117];
+    blake3::Hasher::new()
+        .update(b"many chunks")
+        .finalize_xof()
+        .fill(&mut data);
+    let stage = store.stage().unwrap();
+    let plan = stage
+        .ingest(Profile::Fixed64k, std::io::Cursor::new(&data))
+        .unwrap();
+    let object = Object {
+        cid: plan.cid,
+        directory: false,
+    };
+    let generation = stage.publish("uxp/user/file", Vec::new()).unwrap();
+    let policy = Arc::new(Policy {
+        root: object,
+        current: Mutex::new(Some(generation)),
+        revoked: AtomicBool::new(false),
+    });
+    let service = Service::new(store, policy);
+    let (client, server) = tokio::io::duplex(4096);
+    let (input, output) = split(server);
+    let service_copy = service.clone();
+    let task = tokio::spawn(async move { serve(service_copy, 16384, input, output).await });
+    let (mut input, mut output) = split(client);
+    write_message(&mut output, &request(0x61, object, Vec::new()), 16384)
+        .await
+        .unwrap();
+    let mut actual = Vec::new();
+    let mut batches = 0;
+    while let Some(message) = read_message(&mut input, 16384).await.unwrap() {
+        let body = wire::split(&message).unwrap().1;
+        if let Some(batch) = body.get(&1) {
+            actual.extend_from_slice(
+                wire::field(batch.map().unwrap(), 4)
+                    .unwrap()
+                    .bytes()
+                    .unwrap(),
+            );
+            batches += 1;
+        }
+    }
+    task.await.unwrap().unwrap();
+    assert_eq!(batches, 24);
+    assert_eq!(actual, data);
+
+    let (mut client, server) = tokio::io::duplex(64);
+    let (input, output) = split(server);
+    let task = tokio::spawn(async move { serve(service, 16384, input, output).await });
+    // Length rejected from its prefix, without allocating or waiting for a body.
+    client
+        .write_all(&(0x80000000u32 | 16385).to_be_bytes())
+        .await
+        .unwrap();
+    assert!(task.await.unwrap().is_err());
+}

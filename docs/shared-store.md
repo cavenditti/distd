@@ -84,6 +84,20 @@ adapts one already-authenticated request stream with negotiated `mms`; it does
 not implement HELLO, ATTACH, TLS or capability-token cryptography. Those owning
 UXP crates are still stubs in the source checkout.
 
-The native Snix backend and Linux mount integration are separate integration
-steps. These APIs alone do not claim a mounted Snix filesystem, a deployed UXP
-network service or FUSE passthrough.
+The native Snix backend is implemented in the sibling distd-snix workspace and
+has real QUIC lazy-read/restart tests. The optional Linux client `fuse` feature
+adds read-only mounts and backing-FD registration, described in
+[Linux filesystems](linux-filesystems.md). A deployed UXP listener still needs
+the caller's authenticated session/capability layer.
+
+## Native file integrity
+
+Legacy FsStorage native opens verify every original chunk and copy the verified
+bytes to a Linux memfd sealed against writes, resizing and removal of seals.
+Reopening a same-size corrupted candidate fails; an already returned descriptor
+continues to contain the original bytes. Other platforms use verifying chunk
+reads. `has_cas_blob` is only a presence/size hint.
+
+The older `LazyBlobHydrator` now keeps at most 8 MiB of fetched payload and fetches
+one missing chunk at a time, including whole-file materialization. The shared
+store lazy path already uses persistent storage and bounded active reads.

@@ -11,10 +11,7 @@ use uxp_store::file::{self, Child, FileNode};
 use uxp_store::{hash, Digest, EncodedNode};
 
 fn load(name: &str) -> Value {
-    let path = format!(
-        "{}/vectors/{name}",
-        env!("CARGO_MANIFEST_DIR")
-    );
+    let path = format!("{}/vectors/{name}", env!("CARGO_MANIFEST_DIR"));
     serde_json::from_str(&std::fs::read_to_string(&path).expect("read vectors")).unwrap()
 }
 

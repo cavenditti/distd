@@ -1105,12 +1105,12 @@ impl FsStorage {
         Ok(info)
     }
 
-    /// Return the lowerdir mount specification (`<erofs_mount>:<cas_blobs_root>`) for mounting
+    /// Return the lowerdir mount specification (`<erofs_mount>::<cas_blobs_root>`) for mounting
     /// a `composefs` OverlayFS view backed by this storage's CAS blob store.
     #[must_use]
     pub fn composefs_overlay_lowerdir(&self, erofs_mount_point: &Path) -> PathBuf {
         let mut combined = erofs_mount_point.as_os_str().to_os_string();
-        combined.push(":");
+        combined.push("::");
         combined.push(self.cas_blobs_root().as_os_str());
         PathBuf::from(combined)
     }
@@ -1125,6 +1125,16 @@ mod tests {
     use crate::item::{EntryKind, FileEntry};
     use crate::utils::testing::temp_path;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn overlay_lowerdir_hides_cas_shards_in_data_only_layer() {
+        let storage = FsStorage::new(temp_path()).unwrap();
+        let expected = format!("/image::{}", storage.cas_blobs_root().display());
+        assert_eq!(
+            storage.composefs_overlay_lowerdir(Path::new("/image")),
+            PathBuf::from(expected)
+        );
+    }
 
     #[test]
     fn composefs_erofs_projects_directory_manifest_with_cas_blob_redirects_and_inline_files() {

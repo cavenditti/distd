@@ -3484,7 +3484,7 @@ impl FsStorage {
             .join(Self::cas_blob_relative_path(blob_hash))
     }
 
-    /// Check whether a verified whole-file blob of `expected_size` bytes is resident in the CAS blob store.
+    /// Check candidate presence and size only. Use `verify_cas_blob` before trusting bytes.
     #[must_use]
     pub fn has_cas_blob(&self, blob_hash: &Hash, expected_size: u64) -> bool {
         fs::symlink_metadata(self.cas_blob_path(blob_hash)).is_ok_and(|metadata| {
@@ -3494,25 +3494,91 @@ impl FsStorage {
         })
     }
 
-    /// Open a resident whole-file blob from the CAS blob store for zero-copy passthrough reads.
-    pub fn open_cas_blob(
-        &self,
-        blob_hash: &Hash,
-        expected_size: u64,
-    ) -> Result<Option<File>, Error> {
-        let path = self.cas_blob_path(blob_hash);
-        let metadata = match fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
-        if !metadata.is_file() || metadata.file_type().is_symlink() {
-            return Err(invalid_state("CAS blob path is not a regular file"));
+    /// Verify the complete resident blob against its original chunk plan.
+    /// Size or pathname alone never establishes integrity.
+    pub fn verify_cas_blob(&self, chunks: &[ChunkInfo]) -> std::io::Result<bool> {
+        let hash = Self::file_blob_hash(chunks).map_err(std::io::Error::other)?;
+        let path = self.cas_blob_path(&hash);
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+            Ok(m) if !m.is_file() || m.file_type().is_symlink() => {
+                return Err(std::io::Error::other("CAS blob is not a regular file"))
+            }
+            Ok(_) => {}
         }
-        if metadata.len() != expected_size {
-            return Err(invalid_state("CAS blob size mismatch"));
+        let mut file = File::open(path)?;
+        Self::copy_verified_blob(&mut file, &mut std::io::sink(), chunks)?;
+        Ok(true)
+    }
+
+    fn copy_verified_blob(
+        source: &mut File,
+        output: &mut impl Write,
+        chunks: &[ChunkInfo],
+    ) -> std::io::Result<()> {
+        for chunk in chunks {
+            if chunk.size > 4 * 1024 * 1024 {
+                return Err(std::io::Error::other(
+                    "chunk exceeds blob verification bound",
+                ));
+            }
+            let mut bytes = vec![0; chunk.size as usize];
+            source.read_exact(&mut bytes)?;
+            if do_hash(&bytes) != chunk.hash {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "CAS blob digest mismatch",
+                ));
+            }
+            output.write_all(&bytes)?;
         }
-        File::open(path).map(Some).map_err(Into::into)
+        let mut trailing = [0];
+        if source.read(&mut trailing)? != 0 {
+            return Err(std::io::Error::other("CAS blob has trailing data"));
+        }
+        Ok(())
+    }
+
+    /// Return a verified immutable backing snapshot on Linux. The anonymous FD
+    /// is sealed against writes, shrinking and growth before it escapes. Other
+    /// platforms use the verified chunk-reader fallback. The FUSE frontend must
+    /// still negotiate and register this FD before enabling kernel passthrough.
+    pub fn open_cas_blob(&self, chunks: &[ChunkInfo]) -> Result<Option<File>, Error> {
+        #[cfg(target_os = "linux")]
+        {
+            use rustix::fs::{fcntl_add_seals, memfd_create, MemfdFlags, SealFlags};
+            let hash = Self::file_blob_hash(chunks)?;
+            let path = self.cas_blob_path(&hash);
+            let metadata = match fs::symlink_metadata(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e.into()),
+                Ok(metadata) => metadata,
+            };
+            if !metadata.is_file() || metadata.file_type().is_symlink() {
+                return Err(invalid_state("CAS blob is not a regular file"));
+            }
+            let mut source = File::open(path)?;
+            let fd = memfd_create(
+                "distd-verified",
+                MemfdFlags::ALLOW_SEALING | MemfdFlags::CLOEXEC,
+            )
+            .map_err(std::io::Error::from)?;
+            let mut snapshot = File::from(fd);
+            Self::copy_verified_blob(&mut source, &mut snapshot, chunks)?;
+            fcntl_add_seals(
+                &snapshot,
+                SealFlags::WRITE | SealFlags::GROW | SealFlags::SHRINK | SealFlags::SEAL,
+            )
+            .map_err(std::io::Error::from)?;
+            snapshot.rewind()?;
+            Ok(Some(snapshot))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = chunks;
+            Ok(None)
+        }
     }
 
     fn ensure_cas_blob_shard_dir(&self, blob_hash: &Hash) -> Result<PathBuf, Error> {
@@ -3600,7 +3666,7 @@ impl FsStorage {
                 )
             })
         })?;
-        if self.has_cas_blob(&blob_hash, expected_size) {
+        if self.verify_cas_blob(file_chunks)? {
             return Ok(self.cas_blob_path(&blob_hash));
         }
 
@@ -3660,7 +3726,14 @@ impl FsStorage {
         staged_data: &HashMap<Hash, StagedChunkSource>,
         destination: &Path,
     ) -> Result<bool, Error> {
-        if !self.has_cas_blob(blob_hash, expected_size) {
+        if file_chunks
+            .iter()
+            .try_fold(0u64, |n, c| n.checked_add(c.size))
+            != Some(expected_size)
+        {
+            return Err(invalid_state("CAS chunk plan size mismatch"));
+        }
+        if !self.verify_cas_blob(file_chunks)? {
             return Ok(false);
         }
         for chunk in file_chunks {

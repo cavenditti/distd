@@ -579,7 +579,10 @@ impl Exchange {
                             .graph
                             .missing
                             .iter()
-                            .map(|a| V::Bytes(a.digest.to_vec()))
+                            .map(|a| a.digest)
+                            .collect::<std::collections::BTreeSet<_>>()
+                            .into_iter()
+                            .map(|digest| V::Bytes(digest.to_vec()))
                             .collect(),
                     ),
                 );

@@ -118,3 +118,45 @@ fn typed_legacy_alias_shares_plain_payload_without_conferring_access() {
     assert!(b.read(legacy).is_err());
     assert_eq!(store.collect().unwrap(), 0);
 }
+
+#[test]
+fn durable_dependencies_keep_transport_alive_across_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path()).unwrap();
+    let stage = store.stage().unwrap();
+    let address = stage.put(Scheme::Blake3V1, b"shared dependency").unwrap();
+    let transport = stage.publish("transport", Vec::new()).unwrap();
+    let transport_id = transport.id().to_owned();
+    let stage = store.stage().unwrap();
+    stage.depend_on(&transport).unwrap();
+    let native = stage.publish("native", Vec::new()).unwrap();
+    let native_id = native.id().to_owned();
+    store
+        .stage()
+        .unwrap()
+        .publish("transport", Vec::new())
+        .unwrap();
+    store
+        .stage()
+        .unwrap()
+        .publish("native", Vec::new())
+        .unwrap();
+    store.retain(&transport_id, false).unwrap();
+    drop(transport);
+    drop(native);
+    drop(store);
+    let store = Store::open(root.path()).unwrap();
+    assert_eq!(store.collect().unwrap(), 0);
+    assert_eq!(
+        store
+            .generation(&transport_id)
+            .unwrap()
+            .read(address)
+            .unwrap()
+            .unwrap(),
+        b"shared dependency"
+    );
+    store.retain(&native_id, false).unwrap();
+    assert_eq!(store.collect().unwrap(), 1);
+    assert!(store.generation(&transport_id).is_err());
+}

@@ -18,7 +18,7 @@
 //! ```
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, VecDeque},
     fs::File,
     io::{self, Read, Seek, SeekFrom},
     path::PathBuf,
@@ -293,10 +293,18 @@ where
     }
 }
 
-/// Wraps a [`BlobChunkSource`] with an interior-mutable cache of on-demand fetched chunks.
+const FETCHED_CACHE_BYTES: usize = 8 * 1024 * 1024;
+#[derive(Default)]
+struct FetchedChunks {
+    chunks: HashMap<Hash, ArcChunk>,
+    order: VecDeque<Hash>,
+    bytes: usize,
+}
+
+/// Wraps a [`BlobChunkSource`] with an 8 MiB FIFO cache of verified fetched chunks.
 pub struct CachedBlobChunkSource<'a, S: BlobChunkSource + ?Sized> {
     base: &'a S,
-    fetched: RwLock<HashMap<Hash, ArcChunk>>,
+    fetched: RwLock<FetchedChunks>,
 }
 
 impl<'a, S: BlobChunkSource + ?Sized> CachedBlobChunkSource<'a, S> {
@@ -304,7 +312,7 @@ impl<'a, S: BlobChunkSource + ?Sized> CachedBlobChunkSource<'a, S> {
     pub fn new(base: &'a S) -> Self {
         Self {
             base,
-            fetched: RwLock::new(HashMap::new()),
+            fetched: RwLock::new(FetchedChunks::default()),
         }
     }
 
@@ -319,16 +327,35 @@ impl<'a, S: BlobChunkSource + ?Sized> CachedBlobChunkSource<'a, S> {
                 format!("fetched chunk {} failed BLAKE3 verification", expected.hash),
             ));
         }
-        self.fetched
-            .write()
-            .unwrap()
+        if chunk.len() > 4 * 1024 * 1024 {
+            return Err(invalid_chunk_size());
+        }
+        let mut cache = self.fetched.write().unwrap();
+        if cache.chunks.contains_key(&expected.hash) {
+            return Ok(());
+        }
+        while cache.bytes + chunk.len() > FETCHED_CACHE_BYTES {
+            let oldest = cache.order.pop_front().expect("nonempty bounded cache");
+            cache.bytes -= cache.chunks.remove(&oldest).unwrap().len();
+        }
+        cache.bytes += chunk.len();
+        cache.order.push_back(expected.hash);
+        cache
+            .chunks
             .insert(expected.hash, Arc::new(chunk.into_vec()));
         Ok(())
     }
 
     /// Return true if `expected` is available in either the overlay cache or the base source.
     pub fn has_chunk(&self, expected: &ChunkInfo) -> io::Result<bool> {
-        if self.fetched.read().unwrap().contains_key(&expected.hash) {
+        if self
+            .fetched
+            .read()
+            .unwrap()
+            .chunks
+            .get(&expected.hash)
+            .is_some_and(|bytes| bytes.len() as u64 == expected.size)
+        {
             return Ok(true);
         }
         match self.base.read_chunk(expected) {
@@ -341,7 +368,14 @@ impl<'a, S: BlobChunkSource + ?Sized> CachedBlobChunkSource<'a, S> {
 
 impl<S: BlobChunkSource + ?Sized> BlobChunkSource for CachedBlobChunkSource<'_, S> {
     fn read_chunk(&self, expected: &ChunkInfo) -> io::Result<ArcChunk> {
-        if let Some(cached) = self.fetched.read().unwrap().get(&expected.hash).cloned() {
+        if let Some(cached) = self
+            .fetched
+            .read()
+            .unwrap()
+            .chunks
+            .get(&expected.hash)
+            .cloned()
+        {
             if cached.len() as u64 != expected.size {
                 return Err(invalid_chunk_size());
             }
@@ -352,7 +386,7 @@ impl<S: BlobChunkSource + ?Sized> BlobChunkSource for CachedBlobChunkSource<'_, 
 }
 
 /// Hybrid lazy hydration bridge supporting:
-/// - **Mode A (`FUSE_PASSTHROUGH` fast-path)**: when the whole-file CAS blob is already resident
+/// - **Verified native snapshot**: when the whole-file CAS blob is already resident
 ///   in `FsStorage` (`.distd-activation-v1/blobs/<prefix>/<blob_hash>`), opens and serves reads
 ///   directly from the native backing file descriptor (`open_passthrough_file`).
 /// - **On-Demand Range Fetching**: when the CAS blob is not yet resident, resolves the exact
@@ -406,10 +440,9 @@ impl<'a, S: BlobChunkSource + ?Sized, F: OnDemandChunkFetcher> LazyBlobHydrator<
     ) -> io::Result<Self> {
         let blob_hash = FsStorage::file_blob_hash(file_chunks)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-        let total_size = ends.last().copied().unwrap_or(0);
         let passthrough_file = match cas_storage {
             Some(storage) => storage
-                .open_cas_blob(&blob_hash, total_size)
+                .open_cas_blob(file_chunks)
                 .map_err(io::Error::other)?,
             None => None,
         };
@@ -449,7 +482,7 @@ impl<'a, S: BlobChunkSource + ?Sized, F: OnDemandChunkFetcher> LazyBlobHydrator<
         }
         if let Some(storage) = self.cas_storage {
             return storage
-                .open_cas_blob(&self.blob_hash, self.len())
+                .open_cas_blob(self.file_chunks)
                 .map_err(io::Error::other);
         }
         Ok(None)
@@ -464,7 +497,7 @@ impl<'a, S: BlobChunkSource + ?Sized, F: OnDemandChunkFetcher> LazyBlobHydrator<
         if self.passthrough_file.is_none() {
             if let Some(storage) = self.cas_storage {
                 self.passthrough_file = storage
-                    .open_cas_blob(&self.blob_hash, self.len())
+                    .open_cas_blob(self.file_chunks)
                     .map_err(io::Error::other)?;
             }
         }
@@ -485,75 +518,85 @@ impl<'a, S: BlobChunkSource + ?Sized, F: OnDemandChunkFetcher> LazyBlobHydrator<
             return Ok(max_len);
         }
 
-        // Determine the exact intersecting chunks in O(log N) and batch-fetch any missing ones.
         let range_end = offset.saturating_add(output.len() as u64).min(self.len());
-        let first_idx = self.ends.partition_point(|end| *end <= offset);
-        let mut missing = Vec::new();
-        let mut seen_hashes = HashSet::new();
-        for idx in first_idx..self.file_chunks.len() {
-            let chunk_start = if idx == 0 { 0 } else { self.ends[idx - 1] };
-            if chunk_start >= range_end {
+        let first = self.ends.partition_point(|end| *end <= offset);
+        let mut copied = 0;
+        for idx in first..self.file_chunks.len() {
+            let start = if idx == 0 { 0 } else { self.ends[idx - 1] };
+            if start >= range_end {
                 break;
             }
-            let chunk = self.file_chunks[idx];
-            if !self.source.has_chunk(&chunk)? && seen_hashes.insert(chunk.hash) {
-                missing.push(chunk);
-            }
+            let expected = &self.file_chunks[idx];
+            let bytes = fetch_one(&self.source, &self.fetcher, expected)?;
+            let begin = offset.saturating_sub(start) as usize;
+            let end = (range_end - start).min(expected.size) as usize;
+            output[copied..copied + end - begin].copy_from_slice(&bytes[begin..end]);
+            copied += end - begin;
         }
-        if !missing.is_empty() {
-            let fetched = self.fetcher.fetch_chunks(&missing)?;
-            let mut received_by_hash: HashMap<Hash, ReceivedChunk> = fetched
-                .into_iter()
-                .map(|(info, data)| (info.hash, data))
-                .collect();
-            for expected in &missing {
-                let data = received_by_hash
-                    .remove(&expected.hash)
-                    .ok_or_else(|| missing_chunk(expected))?;
-                self.source.insert_verified(expected, data)?;
-            }
-        }
-
-        let mut reader = BlobReader::from_chunks(&self.source, self.file_chunks)?;
-        reader.read_at(offset, output)
+        Ok(copied)
     }
 
     /// Fetch any remaining missing chunks of this file and publish the complete verified blob into
     /// `storage`'s native CAS blob store (`.distd-activation-v1/blobs/<prefix>/<blob_hash>`),
     /// upgrading this hydrator to native passthrough mode for all subsequent reads.
     pub fn hydrate_to_cas_blob(&mut self, storage: &FsStorage) -> io::Result<PathBuf> {
-        if storage.has_cas_blob(&self.blob_hash, self.len()) {
+        if storage.verify_cas_blob(self.file_chunks)? {
             let path = storage.cas_blob_path(&self.blob_hash);
             if self.passthrough_file.is_none() {
-                self.passthrough_file = Some(File::open(&path)?);
+                self.passthrough_file = storage
+                    .open_cas_blob(self.file_chunks)
+                    .map_err(io::Error::other)?;
             }
             return Ok(path);
         }
 
-        let mut missing = Vec::new();
-        let mut seen_hashes = HashSet::new();
-        for chunk in self.file_chunks {
-            if !self.source.has_chunk(chunk)? && seen_hashes.insert(chunk.hash) {
-                missing.push(*chunk);
+        struct Fetching<'a, 'b, S: BlobChunkSource + ?Sized, F: OnDemandChunkFetcher> {
+            source: &'a CachedBlobChunkSource<'b, S>,
+            fetcher: &'a F,
+        }
+        impl<S: BlobChunkSource + ?Sized, F: OnDemandChunkFetcher> BlobChunkSource
+            for Fetching<'_, '_, S, F>
+        {
+            fn read_chunk(&self, chunk: &ChunkInfo) -> io::Result<ArcChunk> {
+                fetch_one(self.source, self.fetcher, chunk)
             }
         }
-        if !missing.is_empty() {
-            let fetched = self.fetcher.fetch_chunks(&missing)?;
-            let mut received_by_hash: HashMap<Hash, ReceivedChunk> = fetched
-                .into_iter()
-                .map(|(info, data)| (info.hash, data))
-                .collect();
-            for expected in &missing {
-                let data = received_by_hash
-                    .remove(&expected.hash)
-                    .ok_or_else(|| missing_chunk(expected))?;
-                self.source.insert_verified(expected, data)?;
-            }
-        }
-
-        let path = storage.materialize_cas_blob_from_source(self.file_chunks, &self.source)?;
-        self.passthrough_file = Some(File::open(&path)?);
+        let source = Fetching {
+            source: &self.source,
+            fetcher: &self.fetcher,
+        };
+        let path = storage.materialize_cas_blob_from_source(self.file_chunks, &source)?;
+        self.passthrough_file = storage
+            .open_cas_blob(self.file_chunks)
+            .map_err(io::Error::other)?;
         Ok(path)
+    }
+}
+
+fn fetch_one<S: BlobChunkSource + ?Sized, F: OnDemandChunkFetcher>(
+    source: &CachedBlobChunkSource<'_, S>,
+    fetcher: &F,
+    expected: &ChunkInfo,
+) -> io::Result<ArcChunk> {
+    match source.read_chunk(expected) {
+        Ok(bytes) => {
+            if bytes.len() as u64 != expected.size || hash(&bytes) != expected.hash {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "source chunk mismatch",
+                ));
+            }
+            Ok(bytes)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let mut fetched = fetcher.fetch_chunks(&[*expected])?;
+            if fetched.len() != 1 || fetched[0].0 != *expected {
+                return Err(missing_chunk(expected));
+            }
+            source.insert_verified(expected, fetched.pop().unwrap().1)?;
+            source.read_chunk(expected)
+        }
+        Err(e) => Err(e),
     }
 }
 
@@ -565,6 +608,61 @@ mod tests {
     use crate::chunks::ChunkAlgorithm;
     use crate::utils::testing::temp_path;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn fetched_payload_cache_is_bounded_and_evicted_bytes_can_be_refetched() {
+        let source = PartialMemorySource {
+            resident: RwLock::new(HashMap::new()),
+        };
+        let cache = CachedBlobChunkSource::new(&source);
+        let mut first = None;
+        for i in 0..12u8 {
+            let data = vec![i; 1024 * 1024];
+            let expected = ChunkInfo {
+                hash: hash(&data),
+                size: data.len() as u64,
+            };
+            if i == 0 {
+                first = Some(expected);
+            }
+            cache
+                .insert_verified(&expected, ReceivedChunk::copy_from_slice(&data))
+                .unwrap();
+            assert!(cache.fetched.read().unwrap().bytes <= FETCHED_CACHE_BYTES);
+        }
+        assert!(!cache.has_chunk(&first.unwrap()).unwrap());
+    }
+
+    #[test]
+    fn resident_blob_reopen_rejects_same_size_tampering() {
+        let root = temp_path();
+        let storage = FsStorage::new(root).unwrap();
+        let source = PartialMemorySource::new();
+        source.insert(b"trusted data");
+        let chunks = [ChunkInfo {
+            hash: hash(b"trusted data"),
+            size: 12,
+        }];
+        let path = storage
+            .materialize_cas_blob_from_source(&chunks, &source)
+            .unwrap();
+        assert!(storage.verify_cas_blob(&chunks).unwrap());
+        #[cfg(target_os = "linux")]
+        let mut sealed = storage.open_cas_blob(&chunks).unwrap().unwrap();
+        std::fs::write(&path, b"tampered!!!!").unwrap();
+        assert!(storage.has_cas_blob(&FsStorage::file_blob_hash(&chunks).unwrap(), 12));
+        assert!(storage.verify_cas_blob(&chunks).is_err());
+        #[cfg(target_os = "linux")]
+        {
+            use std::io::Write;
+            assert!(storage.open_cas_blob(&chunks).is_err());
+            let mut original = Vec::new();
+            sealed.read_to_end(&mut original).unwrap();
+            assert_eq!(original, b"trusted data");
+            assert!(sealed.write_all(b"!").is_err());
+            assert!(sealed.set_len(0).is_err());
+        }
+    }
 
     struct PartialMemorySource {
         resident: RwLock<HashMap<Hash, ArcChunk>>,
@@ -661,27 +759,30 @@ mod tests {
         let n = hydrator.read_at(6, &mut buf).unwrap();
         assert_eq!(n, 8);
         assert_eq!(&buf, b"11222233");
-        assert_eq!(fetch_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fetch_calls.load(Ordering::SeqCst), 2);
         assert_eq!(fetched_chunk_count.load(Ordering::SeqCst), 2);
 
         // Re-reading the same range does not trigger any network fetch.
         let mut buf2 = [0u8; 8];
         assert_eq!(hydrator.read_at(6, &mut buf2).unwrap(), 8);
         assert_eq!(&buf2, b"11222233");
-        assert_eq!(fetch_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fetch_calls.load(Ordering::SeqCst), 2);
 
         // Now promote/hydrate the full blob into FsStorage's CAS blob store.
         // Only the remaining 5 missing chunks (0, 4, 5, 6, 7) should be fetched!
         let cas_path = hydrator.hydrate_to_cas_blob(&cas_storage).unwrap();
-        assert_eq!(fetch_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(fetch_calls.load(Ordering::SeqCst), 7);
         assert_eq!(fetched_chunk_count.load(Ordering::SeqCst), 2 + 5);
         assert_eq!(std::fs::read(&cas_path).unwrap(), full_data);
 
         // Subsequent opens/reads use the native passthrough FD directly without calling fetcher.
-        assert!(hydrator.open_passthrough_file().unwrap().is_some());
+        assert_eq!(
+            hydrator.open_passthrough_file().unwrap().is_some(),
+            cfg!(target_os = "linux")
+        );
         let mut full_buf = vec![0u8; full_data.len()];
         assert_eq!(hydrator.read_at(0, &mut full_buf).unwrap(), full_data.len());
         assert_eq!(full_buf, full_data);
-        assert_eq!(fetch_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(fetch_calls.load(Ordering::SeqCst), 7);
     }
 }
