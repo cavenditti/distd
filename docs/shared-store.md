@@ -75,6 +75,9 @@ frames. GET is drained one chunk at a time. PUT requires offer/ready, data,
 explicit end and sender FIN. Only a subsequent authorized `commit` switches a
 namespace. Unknown fields, malformed selectors, truncated streams and revoked
 handles fail closed. Upload scopes never consult unrelated global possession.
+Tests also grant access to a directory whose generation contains a private
+sibling: a warm sibling remains unreadable, and revocation stops an in-progress
+download before its next chunk.
 
 The caller must supply an `Authorizer` tied to its authenticated session;
 there is no default grant. It must check store/read/write capability operations,

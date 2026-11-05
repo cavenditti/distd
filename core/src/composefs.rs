@@ -244,15 +244,16 @@ fn encode_extended_inode(
     buf[2..4].copy_from_slice(&xattr_icount.to_le_bytes());
     buf[4..6].copy_from_slice(&mode.to_le_bytes());
     buf[6..8].copy_from_slice(&0u16.to_le_bytes());
-    buf[8..12].copy_from_slice(&nlink.to_le_bytes());
-    buf[12..20].copy_from_slice(&size.to_le_bytes());
-    buf[20..24].copy_from_slice(&0u32.to_le_bytes());
-    buf[24..28].copy_from_slice(&u_blkaddr.to_le_bytes());
-    buf[28..32].copy_from_slice(&ino.to_le_bytes());
-    buf[32..36].copy_from_slice(&0u32.to_le_bytes()); // uid
-    buf[36..40].copy_from_slice(&0u32.to_le_bytes()); // gid
-    buf[40..48].copy_from_slice(&mtime_sec.to_le_bytes());
-    buf[48..52].copy_from_slice(&0u32.to_le_bytes()); // mtime_nsec
+    // Linux erofs_inode_extended, 64 bytes. Keep these independent of the
+    // compact inode layout: size starts at 8 and nlink is at 44.
+    buf[8..16].copy_from_slice(&size.to_le_bytes());
+    buf[16..20].copy_from_slice(&u_blkaddr.to_le_bytes());
+    buf[20..24].copy_from_slice(&ino.to_le_bytes());
+    buf[24..28].copy_from_slice(&0u32.to_le_bytes()); // uid
+    buf[28..32].copy_from_slice(&0u32.to_le_bytes()); // gid
+    buf[32..40].copy_from_slice(&mtime_sec.to_le_bytes());
+    buf[40..44].copy_from_slice(&0u32.to_le_bytes()); // mtime_nsec
+    buf[44..48].copy_from_slice(&nlink.to_le_bytes());
     buf
 }
 
@@ -641,7 +642,7 @@ pub fn build_composefs_erofs(
                     .checked_add(1)
                     .ok_or_else(|| Error::Other("composefs block count overflow".to_string()))?;
                 nodes[idx].data_start_block = start_block;
-                nodes[idx].encoded_inode_and_xattrs[24..28]
+                nodes[idx].encoded_inode_and_xattrs[16..20]
                     .copy_from_slice(&start_block.to_le_bytes());
                 dir_data_payloads.push((
                     usize::try_from(start_block).map_err(InvalidParameter::from)?
@@ -851,8 +852,8 @@ fn walk_erofs_directory(
     if i_mode & S_IFMT != S_IFDIR {
         return Err(Error::Other("expected EROFS directory inode".to_string()));
     }
-    let i_size = u64::from_le_bytes(inode[12..20].try_into().unwrap());
-    let raw_blkaddr = u32::from_le_bytes(inode[24..28].try_into().unwrap());
+    let i_size = u64::from_le_bytes(inode[8..16].try_into().unwrap());
+    let raw_blkaddr = u32::from_le_bytes(inode[16..20].try_into().unwrap());
     let data_offset =
         usize::try_from(raw_blkaddr).map_err(InvalidParameter::from)? * EROFS_BLOCK_SIZE;
     let data_len = usize::try_from(i_size).map_err(InvalidParameter::from)?;
@@ -959,7 +960,7 @@ fn read_erofs_file_inode(
             "expected EROFS regular file inode".to_string(),
         ));
     }
-    let size = u64::from_le_bytes(inode[12..20].try_into().unwrap());
+    let size = u64::from_le_bytes(inode[8..16].try_into().unwrap());
     let xattr_bytes = if xattr_icount == 0 {
         0usize
     } else {
@@ -1057,12 +1058,12 @@ fn read_erofs_symlink_inode(
     if i_mode & S_IFMT != S_IFLNK || xattr_icount != 0 {
         return Err(Error::Other("expected EROFS symlink inode".to_string()));
     }
-    let size = usize::try_from(u64::from_le_bytes(inode[12..20].try_into().unwrap()))
+    let size = usize::try_from(u64::from_le_bytes(inode[8..16].try_into().unwrap()))
         .map_err(InvalidParameter::from)?;
     let data_offset = match layout {
         EROFS_INODE_LAYOUT_INLINE => inode_offset + EROFS_INODE_EXTENDED_SIZE,
         EROFS_INODE_LAYOUT_PLAIN => {
-            let blkaddr = u32::from_le_bytes(inode[24..28].try_into().unwrap());
+            let blkaddr = u32::from_le_bytes(inode[16..20].try_into().unwrap());
             usize::try_from(blkaddr).map_err(InvalidParameter::from)? * EROFS_BLOCK_SIZE
         }
         _ => return Err(Error::Other("unsupported EROFS symlink layout".to_string())),

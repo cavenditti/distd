@@ -263,6 +263,36 @@ impl LazyFile {
     pub fn is_empty(&self) -> bool {
         self.size == 0
     }
+    /// Return a verified sealed Linux snapshot only when every chunk is resident.
+    /// Larger files retain bounded lazy reads. No network request occurs here.
+    #[cfg(target_os = "linux")]
+    pub fn resident_snapshot(&self) -> io::Result<Option<std::fs::File>> {
+        use rustix::fs::{fcntl_add_seals, memfd_create, MemfdFlags, SealFlags};
+        use std::io::{Seek, Write};
+        if self.size > 16 * 1024 * 1024 {
+            return Ok(None);
+        }
+        let mut file = std::fs::File::from(memfd_create(
+            "distd-lazy",
+            MemfdFlags::ALLOW_SEALING | MemfdFlags::CLOEXEC,
+        )?);
+        for chunk in self.chunks.iter() {
+            let Some(bytes) = self.revision.generation.read(address(chunk))? else {
+                return Ok(None);
+            };
+            if bytes.len() as u64 != chunk.size {
+                return Err(invalid("resident chunk size mismatch"));
+            }
+            file.write_all(&bytes)?;
+        }
+        fcntl_add_seals(
+            &file,
+            SealFlags::WRITE | SealFlags::GROW | SealFlags::SHRINK | SealFlags::SEAL,
+        )?;
+        file.rewind()?;
+        Ok(Some(file))
+    }
+
     /// Bounded range read. The prepared index avoids whole-manifest work per miss.
     pub async fn read_at(&self, offset: u64, length: usize) -> io::Result<Vec<u8>> {
         if length > 4 * 1024 * 1024 {

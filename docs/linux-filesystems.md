@@ -33,9 +33,33 @@ with its `vm` feature, using the existing pinned Snix frontend and the exact
 
 ## Validation status
 
-Core regressions cover same-size corruption, bounded fetched cache eviction and
-the data-only separator. Linux compile and kernel mount checks are separate
-required gates. No new initrd boot is claimed by these APIs.
+On 2026-11-05 the isolated aarch64 Linux lab passed both kernel acceptance tests
+in `distd-snix/tests/quic/mount.rs`:
+
+- Cold direct FUSE reads fetched only touched content. Warm opens registered
+  passthrough backing IDs and kernel reads bypassed the FUSE READ handler.
+- EROFS plus OverlayFS mounted successfully, returned the expected bytes, hid
+  CAS shard directories and rejected writes. This caught and corrected the
+  extended EROFS inode offsets, which an internal encoder/decoder round trip
+  alone had not detected.
+- Snix virtiofs served cold generation A, accepted B while A stayed mounted,
+  read uncached A bytes, survived backend restart, reused its persistent cache,
+  fetched another cold region and safely collected A after its pins were gone.
+
+The FUSE/OverlayFS host ran Linux 7.0.0-42-generic; the QEMU TCG probe guest used
+the existing pinned Linux 6.18.51 kernel/modules. Passthrough registration was
+required, not skipped. Core regressions separately passed same-size corruption,
+sealed descriptor immutability, cache eviction and the data-only separator.
+This is a tiny read-only test guest, not a self-fetching production initrd.
+
+Reproduce from the Snix workspace with a disposable Linux Docker context and
+the existing boot lab's kernel/initrd artifacts:
+
+```sh
+DISTD_DOCKER_CONTEXT=<disposable-context> \
+DISTD_LAZY_ARTIFACTS=<kernel-initrd-directory> \
+  ./scripts/test-filesystem-linux.sh
+```
 
 Protocol references: [OverlayFS data-only layers](https://docs.kernel.org/filesystems/overlayfs.html),
 [FUSE passthrough](https://docs.kernel.org/filesystems/fuse/fuse-passthrough.html),

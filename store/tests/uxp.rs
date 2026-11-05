@@ -314,3 +314,97 @@ async fn framed_get_streams_more_than_sixteen_chunks_and_rejects_oversized_frame
         .unwrap();
     assert!(task.await.unwrap().is_err());
 }
+
+#[test]
+fn directory_grant_cannot_escape_to_warm_sibling_and_revocation_stops_download() {
+    use uxp_store::dir;
+    struct SubtreePolicy {
+        root: Object,
+        generation: Generation,
+        revoked: AtomicBool,
+    }
+    impl Authorizer for SubtreePolicy {
+        fn authorize(&self, handle: u64, _: Operation, _: Object, _: u64) -> Result<Grant, Error> {
+            if self.revoked.load(Ordering::SeqCst) {
+                return Err(Error::Revoked);
+            }
+            if handle != 7 {
+                return Err(Error::Denied);
+            }
+            Ok(Grant {
+                root: self.root,
+                generation: Some(self.generation.clone()),
+                namespace: "readonly".into(),
+                immutable: true,
+            })
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path()).unwrap();
+    let stage = store.stage().unwrap();
+    let mut data = vec![0; 170_000];
+    blake3::Hasher::new()
+        .update(b"directory scope")
+        .finalize_xof()
+        .fill(&mut data);
+    let allowed = stage
+        .ingest(Profile::Fixed64k, std::io::Cursor::new(&data))
+        .unwrap();
+    let outside = stage
+        .ingest(Profile::Cdc, std::io::Cursor::new(b"private sibling"))
+        .unwrap();
+    let tree = dir::build(vec![dir::Entry {
+        name: "visible".into(),
+        mtime: 1,
+        kind: dir::Kind::File {
+            cid: allowed.cid,
+            size: data.len() as u64,
+            executable: false,
+        },
+    }])
+    .unwrap();
+    for node in &tree.nodes {
+        stage
+            .put(distd_store::Scheme::UxpDirNodeV1, &node.bytes)
+            .unwrap();
+    }
+    let directory = Object {
+        cid: tree.root,
+        directory: true,
+    };
+    // The same generation contains the outside payload, so only graph reachability
+    // (not physical possession or broad generation membership) protects it.
+    let policy = Arc::new(SubtreePolicy {
+        root: directory,
+        generation: stage.publish("combined", Vec::new()).unwrap(),
+        revoked: AtomicBool::new(false),
+    });
+    let service = Service::new(store, policy.clone());
+    let mut have = service.exchange(16384).unwrap();
+    assert_eq!(
+        deliver(&mut have, &request(0x60, directory, vec![(4, V::Uint(3))])).len(),
+        1
+    );
+    let outsider = Object {
+        cid: outside.cid,
+        directory: false,
+    };
+    let mut get = service.exchange(16384).unwrap();
+    assert_eq!(
+        get.receive(&request(0x61, outsider, Vec::new()).encode())
+            .unwrap_err(),
+        Error::NotFound
+    );
+    let allowed = Object {
+        cid: allowed.cid,
+        directory: false,
+    };
+    let mut get = service.exchange(16384).unwrap();
+    assert!(get
+        .receive(&request(0x61, allowed, Vec::new()).encode())
+        .unwrap()
+        .is_empty());
+    assert!(get.next_response().unwrap().is_some());
+    policy.revoked.store(true, Ordering::SeqCst);
+    assert_eq!(get.next_response().unwrap_err(), Error::Revoked);
+}

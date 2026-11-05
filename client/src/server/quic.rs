@@ -172,10 +172,17 @@ impl QuicTransportClient {
             .map_err(|err| ServerRequest::Connection(ServerConnection::Quic(err.to_string())))?;
 
         let verifier = Arc::new(PinnedServerCertVerifier::new(expected_certificate));
-        let rustls_config = rustls::ClientConfig::builder()
-            .dangerous()
-            .with_custom_certificate_verifier(verifier.clone())
-            .with_no_client_auth();
+        // Embedders such as Snix may also enable aws-lc through other crates.
+        // Select our verifier's provider explicitly instead of process-global
+        // feature inference, which panics when both providers are enabled.
+        let rustls_config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(|err| ServerRequest::Connection(ServerConnection::Quic(err.to_string())))?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier.clone())
+        .with_no_client_auth();
         let mut client_config = ClientConfig::new(Arc::new(
             quinn::crypto::rustls::QuicClientConfig::try_from(rustls_config).map_err(|err| {
                 ServerRequest::Connection(ServerConnection::Quic(err.to_string()))

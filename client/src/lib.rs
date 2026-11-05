@@ -13,3 +13,6 @@ pub mod session;
 pub mod settings;
 
 pub use error::Client as ClientError;
+
+#[cfg(all(feature = "fuse", target_os = "linux"))]
+pub mod mount;
