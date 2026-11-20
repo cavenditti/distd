@@ -1,6 +1,15 @@
-use blake3::guts::{parent_cv, ChunkState, CHUNK_LEN};
+use blake3::hazmat::{
+    merge_subtrees_non_root, merge_subtrees_root, ChainingValue, HasherExt, Mode,
+};
+use blake3::{Hasher, CHUNK_LEN};
 
-use blake3::Hasher;
+/// Chaining value of the chunk at `index`, computed independently of its neighbours.
+fn chunk_cv(index: u64, input: &[u8]) -> ChainingValue {
+    Hasher::new()
+        .set_input_offset(index * CHUNK_LEN as u64)
+        .update(input)
+        .finalize_non_root()
+}
 
 #[test]
 fn parents() {
@@ -9,16 +18,16 @@ fn parents() {
 
     buf[0] = b'a';
     hasher.update(&buf);
-    let chunk0_cv = ChunkState::new(0).update(&buf).finalize(false);
+    let chunk0_cv = chunk_cv(0, &buf);
 
     buf[0] = b'b';
     hasher.update(&buf);
-    let chunk1_cv = ChunkState::new(1).update(&buf).finalize(false);
+    let chunk1_cv = chunk_cv(1, &buf);
 
     hasher.update(b"c");
-    let chunk2_cv = ChunkState::new(2).update(b"c").finalize(false);
+    let chunk2_cv = chunk_cv(2, b"c");
 
-    let parent = parent_cv(&chunk0_cv, &chunk1_cv, false);
-    let root = parent_cv(&parent, &chunk2_cv, true);
+    let parent = merge_subtrees_non_root(&chunk0_cv, &chunk1_cv, Mode::Hash);
+    let root = merge_subtrees_root(&parent, &chunk2_cv, Mode::Hash);
     assert_eq!(hasher.finalize(), root);
 }
