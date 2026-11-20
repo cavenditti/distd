@@ -23,7 +23,6 @@ use distd_core::signature::{
 };
 use distd_core::transport::{maybe_compress_sync_payload_owned, SYNC_PAYLOAD_BATCH_TARGET_BYTES};
 use distd_core::utils::serde::BitcodeSerializable;
-use distd_core::utils::uuid::slice_to_uuid;
 use ring::error::KeyRejected;
 use ring::pkcs8::Document;
 use ring::signature::{Ed25519KeyPair, KeyPair};
@@ -557,7 +556,16 @@ where
         addr: SocketAddr,
         request: ClientRegister,
     ) -> Result<ProtoServerMetadata, String> {
-        let requested_uuid = request.uuid.as_deref().map(slice_to_uuid);
+        let requested_uuid = request
+            .uuid
+            .as_deref()
+            .map(|bytes| {
+                Uuid::from_slice(bytes)
+                    .ok()
+                    .filter(|uuid| !uuid.is_nil())
+                    .ok_or_else(|| String::from("Invalid client UUID"))
+            })
+            .transpose()?;
         let known_uuid = match requested_uuid {
             Some(uuid) if self.clients.read().await.contains_key(&uuid) => Some(uuid),
             _ => None,
@@ -575,11 +583,15 @@ where
                 .map_err(|_| String::from("Invalid enrollment token"))?;
         }
         let uuid = self
-            .register_client(
+            .register_client_inner(
                 request.name,
                 addr,
                 Version::from_str(&request.version).ok(),
-                known_uuid,
+                requested_uuid,
+                // An unknown UUID may be restored only after enrollment-token
+                // authentication above. Keep the client's durable identity and
+                // certificate/rollback records intact across server restarts.
+                known_uuid.is_none(),
             )
             .await
             .map_err(|_| String::from("Cannot assign new UUID"))?;
@@ -788,6 +800,18 @@ where
         version: Option<Version>,
         uuid: Option<Uuid>,
     ) -> Result<Uuid, RegisterError> {
+        self.register_client_inner(name, addr, version, uuid, false)
+            .await
+    }
+
+    async fn register_client_inner(
+        &self,
+        name: ClientName,
+        addr: SocketAddr,
+        version: Option<Version>,
+        uuid: Option<Uuid>,
+        authenticated_reenrollment: bool,
+    ) -> Result<Uuid, RegisterError> {
         if name.is_empty() || name.len() > MAX_CLIENT_NAME_BYTES {
             tracing::warn!(reason = "invalid_name", "client registration rejected");
             return Err(RegisterError);
@@ -801,6 +825,22 @@ where
             if let Some(existing) = clients.get_mut(&u) {
                 existing.last_heartbeat = SystemTime::now();
                 tracing::info!("existing client registration refreshed");
+                Ok(u)
+            } else if authenticated_reenrollment
+                && !u.is_nil()
+                && clients.len() < self.max_registered_clients
+            {
+                clients.insert(
+                    u,
+                    Client {
+                        addr,
+                        name,
+                        uuid: u,
+                        version,
+                        last_heartbeat: SystemTime::now(),
+                    },
+                );
+                tracing::info!("authenticated client registration restored");
                 Ok(u)
             } else {
                 tracing::warn!(reason = "unknown_uuid", "client registration rejected");
@@ -1645,6 +1685,76 @@ mod tests {
             PublisherSignature::try_from(pair.sign(statement.as_bytes()).as_ref()).unwrap(),
         );
         (sequence, envelope)
+    }
+
+    #[tokio::test]
+    async fn reenrollment_preserves_identity_only_with_token_and_within_registry_limit() {
+        let server = ProductionServer::new_ephemeral(HashMapStorage::default())
+            .with_enrollment_token("test-enrollment")
+            .with_client_registry_limit(1);
+        let address = "127.0.0.1:12345".parse().unwrap();
+        let previous_uuid = uuid::Uuid::from_u128(7);
+        let request = |id: uuid::Uuid, token: Option<&str>| distd_core::proto::ClientRegister {
+            name: "returning-client".to_string(),
+            version: "0.2.0".to_string(),
+            uuid: Some(id.as_bytes().to_vec()),
+            enrollment_token: token.map(str::to_owned),
+        };
+        // An unknown UUID is not itself an enrollment credential.
+        for token in [None, Some("wrong")] {
+            assert!(server
+                .register_response(address, request(previous_uuid, token))
+                .await
+                .is_err());
+            assert!(server.clients.read().await.is_empty());
+        }
+        assert!(server
+            .register_client(
+                "returning-client".into(),
+                address,
+                None,
+                Some(previous_uuid)
+            )
+            .await
+            .is_err());
+        let restored = server
+            .register_response(address, request(previous_uuid, Some("test-enrollment")))
+            .await
+            .unwrap();
+        assert_eq!(restored.uuid, Some(previous_uuid.as_bytes().to_vec()));
+        // Existing handles still work at capacity; a distinct restored handle
+        // consumes a registry slot and must not bypass admission.
+        assert!(server
+            .register_response(address, request(previous_uuid, None))
+            .await
+            .is_ok());
+        assert!(server
+            .register_response(
+                address,
+                request(uuid::Uuid::from_u128(8), Some("test-enrollment")),
+            )
+            .await
+            .is_err());
+        assert_eq!(server.clients.read().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn reenrollment_rejects_malformed_or_nil_identity_without_mutation() {
+        let server = ProductionServer::new_ephemeral(HashMapStorage::default())
+            .with_enrollment_token("test-enrollment");
+        for bytes in [vec![], vec![1; 15], vec![1; 17], vec![0; 16]] {
+            let request = distd_core::proto::ClientRegister {
+                name: "returning-client".into(),
+                version: "0.2.0".into(),
+                uuid: Some(bytes),
+                enrollment_token: Some("test-enrollment".into()),
+            };
+            assert!(server
+                .register_response("127.0.0.1:12345".parse().unwrap(), request)
+                .await
+                .is_err());
+            assert!(server.clients.read().await.is_empty());
+        }
     }
 
     #[tokio::test]

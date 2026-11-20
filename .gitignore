@@ -1,4 +1,6 @@
 /target
+/result
+/result-*
 /ppspp-rs
 
 # temporary

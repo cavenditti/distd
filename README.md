@@ -39,6 +39,22 @@ multi-source scheduling, HAVE propagation, or swarm protocol.
 The repository pins Rust 1.96.0 for normal development. The optional
 `nightly-bench` feature requires a current nightly toolchain.
 
+## Nix packages and NixOS service
+
+The locked flake builds the client and server with vendored Cargo dependencies:
+
+```sh
+nix build .#distd                  # both binaries in result/bin
+nix build .#distd-client           # distd_client only
+nix build .#distd-server           # distd_server only
+nix flake check --print-build-logs # Linux: Rust, signed transfer and NixOS service tests
+```
+
+The exported `nixosModules.distd` module runs a persistent server as an isolated
+service user, loads tokens from runtime credential files and keeps HTTP
+administration on loopback. See [the Nix guide](docs/nix.md) for configuration,
+supported systems, client usage and the distinction from the distd-snix boot lab.
+
 ## Secure local setup
 
 The server refuses to start without an enrollment token. HTTP publication and
@@ -410,7 +426,9 @@ path around either requirement.
   again.
 - Server metadata and chunk storage must be backed up and restored together.
 - Client UUIDs are session authorization handles; after a server restart,
-  clients re-enroll using the configured enrollment secret.
+  clients re-enroll using the configured enrollment secret. Authenticated
+  re-enrollment restores the saved UUID so durable client trust and rollback
+  state remain valid; an unknown UUID alone never authorizes enrollment.
 - Filesystem containment rejects existing symlink components but does not claim
   protection from a hostile local process racing filesystem operations.
 - No license has been selected for the repository yet.

@@ -8,6 +8,24 @@ permissions:
   contents: read
 
 jobs:
+  nix:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+      - name: Evaluate every supported system
+        run: nix flake check --all-systems --no-build
+      - name: Build packages and run signed-transfer and NixOS service checks
+        run: nix flake check --print-build-logs
+
   stable:
     runs-on: ubuntu-latest
     steps:
