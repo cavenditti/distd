@@ -40,6 +40,21 @@ capabilities. `materialize` creates a private verified copy, so mutable clients
 cannot change CAS bytes through hard links. Its returned FD is not a kernel
 passthrough registration or a promise of filesystem-level immutability.
 
+## Transport-agnostic lazy hydration & mounts
+
+`distd_store::lazy` provides `ChunkFetcher`, `LazyLimits` (four concurrent
+transfers and 64 single-flight coalescing stripes by default), `LazyTraffic`,
+and `LazyFile`. Protocol adapters (`distd_client`'s DSWP `LazyRevision`, a
+`UXP-STORE` `GET` client, or Snix) supply a `ChunkFetcher` while sharing
+binary-searched 4 MiB range reads, persistent `Generation` verification/caching,
+and Linux sealed-memfd snapshots.
+
+`distd_core::composefs::build_composefs_erofs_from_entries` generalizes EROFS v1
+metadata generation over `ComposefsEntry` (`Directory`, `File`, `Symlink` with
+optional per-entry `mtime`), and `distd_store::mount` (`MountTree`, including
+`MountTree::from_uxp_directory`) provides transport-independent read-only FUSE
+passthrough and `OverlayFS(image::data)` mounts behind `distd_store/fuse`.
+
 ## Revision-bound lazy client
 
 `AuthenticatedSession::accept_lazy` authenticates current metadata, records the
@@ -47,10 +62,8 @@ normal durable rollback watermark, saves a private admission record, and
 publishes a payload-free generation. `resume_lazy` restores a retained exact
 generation after restart and rechecks publisher trust and its signature.
 
-`LazyRevision::open_file` prepares a file index once. Reads fetch only intersected
-chunks, verify them and cache them persistently. Four concurrent transfers and
-64 coalescing locks bound active work; cancellation releases locks and permits.
-Each read is capped at 4 MiB. Warm reads still require a valid admitted handle.
+`LazyRevision::open_file` prepares a `distd_store::lazy::LazyFile` backed by a
+DSWP `ChunkFetcher`. Warm reads still require a valid admitted handle.
 
 Reads from accepted A request A's explicit version even after accepting B.
 They compare the returned manifest to the exact admitted response; they do not

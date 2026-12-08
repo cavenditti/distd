@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::chunk_storage::fs_storage::FsStorage;
-use crate::chunk_storage::validate_revision_metadata;
+use crate::chunk_storage::{cas_blob_relative_path, file_blob_hash, validate_revision_metadata};
 use crate::chunks::ChunkInfo;
 use crate::error::{Error, InvalidParameter};
 use crate::hash::Hash;
@@ -134,10 +134,39 @@ pub struct ComposefsImageInfo {
     pub symlinks: Vec<ComposefsSymlinkProjection>,
 }
 
+/// Transport-independent entry fed into [`build_composefs_erofs_from_entries`].
+///
+/// Works equally for `distd` legacy manifests (where `blob_hash` is `file_blob_hash`) and
+/// `UXP-STORE` directory trees (where `blob_hash` is the file's ADR-0009 `cid` and directories
+/// carry explicit per-entry `mtime_sec` and empty-directory nodes).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ComposefsEntry {
+    /// An explicit directory (supports empty directories and per-directory `mtime`).
+    Directory {
+        relative_path: String,
+        mtime_sec: Option<u64>,
+    },
+    /// A regular or executable file backed by a content-addressed digest (`/<2-hex>/<digest>`).
+    File {
+        relative_path: String,
+        size: u64,
+        blob_hash: Hash,
+        executable: bool,
+        mtime_sec: Option<u64>,
+    },
+    /// A symbolic link with its exact UTF-8 target.
+    Symlink {
+        relative_path: String,
+        target: String,
+        mtime_sec: Option<u64>,
+    },
+}
+
 #[derive(Debug)]
 struct DirBuilderNode {
     subdirs: BTreeMap<String, DirBuilderNode>,
     files: BTreeMap<String, NodeSpec>,
+    mtime_sec: Option<u64>,
 }
 
 impl DirBuilderNode {
@@ -145,6 +174,7 @@ impl DirBuilderNode {
         Self {
             subdirs: BTreeMap::new(),
             files: BTreeMap::new(),
+            mtime_sec: None,
         }
     }
 }
@@ -157,12 +187,14 @@ struct FileSpec {
     redirect_path: Option<String>,
     inline_data: Option<Vec<u8>>,
     executable: bool,
+    mtime_sec: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
 struct SymlinkSpec {
     relative_path: String,
     target: String,
+    mtime_sec: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -176,6 +208,7 @@ enum PlannedNodeKind {
     Directory {
         children: Vec<(String, usize, u8)>,
         nlink: u32,
+        mtime_sec: Option<u64>,
     },
     File(FileSpec),
     /// A symbolic link whose target does not fit inline and needs one data block.
@@ -315,11 +348,7 @@ fn encode_directory_blocks(
     Ok(blocks)
 }
 
-fn insert_file_into_tree(
-    root: &mut DirBuilderNode,
-    relative_path: &Path,
-    spec: NodeSpec,
-) -> Result<(), Error> {
+fn split_canonical_components(relative_path: &Path) -> Result<Vec<String>, Error> {
     let canonical = crate::utils::path::validate_relative(relative_path)?;
     let components: Vec<String> = canonical
         .components()
@@ -335,6 +364,45 @@ fn insert_file_into_tree(
             "composefs entry path must not be empty".to_string(),
         ));
     }
+    Ok(components)
+}
+
+fn insert_dir_into_tree(
+    root: &mut DirBuilderNode,
+    relative_path: &Path,
+    mtime_sec: Option<u64>,
+) -> Result<(), Error> {
+    let components = split_canonical_components(relative_path)?;
+    let mut current = root;
+    for dir_name in &components {
+        if current.files.contains_key(dir_name) {
+            return Err(Error::Other(format!(
+                "composefs path conflict at component '{dir_name}'"
+            )));
+        }
+        current = current
+            .subdirs
+            .entry(dir_name.clone())
+            .or_insert_with(DirBuilderNode::new);
+    }
+    if current.mtime_sec.is_some() && mtime_sec.is_some() && current.mtime_sec != mtime_sec {
+        return Err(Error::Other(format!(
+            "composefs conflicting mtime on directory '{}'",
+            relative_path.display()
+        )));
+    }
+    if mtime_sec.is_some() {
+        current.mtime_sec = mtime_sec;
+    }
+    Ok(())
+}
+
+fn insert_file_into_tree(
+    root: &mut DirBuilderNode,
+    relative_path: &Path,
+    spec: NodeSpec,
+) -> Result<(), Error> {
+    let components = split_canonical_components(relative_path)?;
     let mut current = root;
     for dir_name in &components[..components.len() - 1] {
         if current.files.contains_key(dir_name) {
@@ -370,6 +438,7 @@ fn flatten_tree(
         kind: PlannedNodeKind::Directory {
             children: Vec::new(),
             nlink,
+            mtime_sec: node.mtime_sec,
         },
         encoded_inode_and_xattrs: vec![0u8; EROFS_INODE_EXTENDED_SIZE],
         inline_tail: Vec::new(),
@@ -438,7 +507,7 @@ fn flatten_tree(
             spec.size,
             EROFS_NULL_ADDR,
             file_ino,
-            options.mtime_sec,
+            spec.mtime_sec.unwrap_or(options.mtime_sec),
         );
         nodes[file_idx].encoded_inode_and_xattrs[..EROFS_INODE_EXTENDED_SIZE]
             .copy_from_slice(&inode_bytes);
@@ -483,7 +552,7 @@ fn plan_symlink(
         target.len() as u64,
         EROFS_NULL_ADDR,
         ino,
-        options.mtime_sec,
+        link.mtime_sec.unwrap_or(options.mtime_sec),
     );
     nodes.push(PlannedNode {
         ino,
@@ -498,14 +567,14 @@ fn plan_symlink(
     Ok(link_idx)
 }
 
-fn build_file_spec(
+fn build_file_spec_from_hash(
     relative_path: String,
     size: u64,
-    file_chunks: &[ChunkInfo],
+    blob_hash: Hash,
     executable: bool,
+    mtime_sec: Option<u64>,
     options: &ComposefsOptions,
 ) -> Result<FileSpec, Error> {
-    let blob_hash = FsStorage::file_blob_hash(file_chunks)?;
     if size <= options.max_inline_bytes as u64 {
         if let Some(inline_bytes) = options.inline_files.get(&relative_path) {
             if inline_bytes.len() as u64 != size {
@@ -520,10 +589,11 @@ fn build_file_spec(
                 redirect_path: None,
                 inline_data: Some(inline_bytes.clone()),
                 executable,
+                mtime_sec,
             });
         }
     }
-    let rel_blob = FsStorage::cas_blob_relative_path(&blob_hash);
+    let rel_blob = cas_blob_relative_path(&blob_hash);
     let redirect_path = format!("/{}", rel_blob.to_string_lossy().replace('\\', "/"));
     Ok(FileSpec {
         relative_path,
@@ -532,7 +602,71 @@ fn build_file_spec(
         redirect_path: Some(redirect_path),
         inline_data: None,
         executable,
+        mtime_sec,
     })
+}
+
+/// Build a deterministic `composefs` EROFS v1 metadata image from transport-independent
+/// [`ComposefsEntry`] items and a root identity digest (used to derive the deterministic 16-byte
+/// volume UUID).
+pub fn build_composefs_erofs_from_entries<I>(
+    root_digest: &Hash,
+    entries: I,
+    options: &ComposefsOptions,
+) -> Result<(Vec<u8>, ComposefsImageInfo), Error>
+where
+    I: IntoIterator<Item = ComposefsEntry>,
+{
+    let mut root_tree = DirBuilderNode::new();
+    for entry in entries {
+        match entry {
+            ComposefsEntry::Directory {
+                relative_path,
+                mtime_sec,
+            } => {
+                insert_dir_into_tree(&mut root_tree, Path::new(&relative_path), mtime_sec)?;
+            }
+            ComposefsEntry::File {
+                relative_path,
+                size,
+                blob_hash,
+                executable,
+                mtime_sec,
+            } => {
+                let spec = build_file_spec_from_hash(
+                    relative_path.clone(),
+                    size,
+                    blob_hash,
+                    executable,
+                    mtime_sec,
+                    options,
+                )?;
+                insert_file_into_tree(
+                    &mut root_tree,
+                    Path::new(&relative_path),
+                    NodeSpec::File(spec),
+                )?;
+            }
+            ComposefsEntry::Symlink {
+                relative_path,
+                target,
+                mtime_sec,
+            } => {
+                if target.is_empty() || target.len() > 4095 || target.contains('\0') {
+                    return Err(Error::Other(
+                        "composefs symlink target must be 1..=4095 non-NUL UTF-8 bytes".to_string(),
+                    ));
+                }
+                let spec = NodeSpec::Symlink(SymlinkSpec {
+                    relative_path: relative_path.clone(),
+                    target,
+                    mtime_sec,
+                });
+                insert_file_into_tree(&mut root_tree, Path::new(&relative_path), spec)?;
+            }
+        }
+    }
+    encode_composefs_tree(&root_tree, root_digest, options)
 }
 
 /// Build a deterministic `composefs` EROFS v1 metadata image from a verified [`Item`].
@@ -542,7 +676,7 @@ pub fn build_composefs_erofs(
 ) -> Result<(Vec<u8>, ComposefsImageInfo), Error> {
     validate_revision_metadata(item)?;
 
-    let mut root_tree = DirBuilderNode::new();
+    let mut entries = Vec::new();
     if item.manifest.entries.is_empty() {
         let file_name = item
             .metadata
@@ -553,14 +687,13 @@ pub fn build_composefs_erofs(
                 Error::Other("single-file revision path must have a UTF-8 file name".to_string())
             })?
             .to_string();
-        let spec = build_file_spec(
-            file_name.clone(),
-            item.manifest.total_size,
-            &item.chunks,
-            false,
-            options,
-        )?;
-        insert_file_into_tree(&mut root_tree, Path::new(&file_name), NodeSpec::File(spec))?;
+        entries.push(ComposefsEntry::File {
+            relative_path: file_name,
+            size: item.manifest.total_size,
+            blob_hash: file_blob_hash(&item.chunks)?,
+            executable: false,
+            mtime_sec: None,
+        });
     } else {
         for entry in &item.manifest.entries {
             let start = entry.chunk_range.0 as usize;
@@ -568,25 +701,33 @@ pub fn build_composefs_erofs(
             let file_chunks = item.chunks.get(start..end).ok_or_else(|| {
                 Error::Other("manifest entry chunk range out of bounds".to_string())
             })?;
-            let spec = match &entry.kind {
-                EntryKind::Symlink { target } => NodeSpec::Symlink(SymlinkSpec {
+            match &entry.kind {
+                EntryKind::Symlink { target } => entries.push(ComposefsEntry::Symlink {
                     relative_path: entry.relative_path.clone(),
                     target: target.clone(),
+                    mtime_sec: None,
                 }),
-                EntryKind::Regular | EntryKind::Executable => NodeSpec::File(build_file_spec(
-                    entry.relative_path.clone(),
-                    entry.size,
-                    file_chunks,
-                    entry.kind == EntryKind::Executable,
-                    options,
-                )?),
-            };
-            insert_file_into_tree(&mut root_tree, Path::new(&entry.relative_path), spec)?;
+                EntryKind::Regular | EntryKind::Executable => entries.push(ComposefsEntry::File {
+                    relative_path: entry.relative_path.clone(),
+                    size: entry.size,
+                    blob_hash: file_blob_hash(file_chunks)?,
+                    executable: entry.kind == EntryKind::Executable,
+                    mtime_sec: None,
+                }),
+            }
         }
     }
 
+    build_composefs_erofs_from_entries(&item.metadata.root.hash, entries, options)
+}
+
+fn encode_composefs_tree(
+    root_tree: &DirBuilderNode,
+    root_digest: &Hash,
+    options: &ComposefsOptions,
+) -> Result<(Vec<u8>, ComposefsImageInfo), Error> {
     let mut nodes = Vec::new();
-    let root_idx = flatten_tree(&root_tree, options, &mut nodes)?;
+    let root_idx = flatten_tree(root_tree, options, &mut nodes)?;
     debug_assert_eq!(root_idx, 0);
 
     // Reserve bytes 0..2048 in block 0 for boot sector (0..1024) + superblock (1024..2048),
@@ -627,12 +768,16 @@ pub fn build_composefs_erofs(
         let self_nid = nodes[idx].nid;
         let parent_nid = parent_nids[idx];
         let dir_info = match &nodes[idx].kind {
-            PlannedNodeKind::Directory { children, nlink } => {
+            PlannedNodeKind::Directory {
+                children,
+                nlink,
+                mtime_sec,
+            } => {
                 let resolved: Vec<(String, u64, u8)> = children
                     .iter()
                     .map(|(name, child_idx, ft)| (name.clone(), nodes[*child_idx].nid, *ft))
                     .collect();
-                Some((resolved, *nlink))
+                Some((resolved, *nlink, *mtime_sec))
             }
             PlannedNodeKind::SymlinkBlock(link) => {
                 let mut block = link.target.as_bytes().to_vec();
@@ -653,7 +798,7 @@ pub fn build_composefs_erofs(
             }
             PlannedNodeKind::File(_) | PlannedNodeKind::SymlinkInline(_) => None,
         };
-        if let Some((resolved_children, nlink)) = dir_info {
+        if let Some((resolved_children, nlink, dir_mtime)) = dir_info {
             let dir_blocks = encode_directory_blocks(self_nid, parent_nid, &resolved_children)?;
             let block_count = u32::try_from(dir_blocks.len() / EROFS_BLOCK_SIZE)
                 .map_err(InvalidParameter::from)?;
@@ -673,7 +818,7 @@ pub fn build_composefs_erofs(
                 dir_size,
                 start_block,
                 nodes[idx].ino,
-                options.mtime_sec,
+                dir_mtime.unwrap_or(options.mtime_sec),
             );
             nodes[idx].encoded_inode_and_xattrs[..EROFS_INODE_EXTENDED_SIZE]
                 .copy_from_slice(&inode_bytes);
@@ -729,7 +874,7 @@ pub fn build_composefs_erofs(
     let root_nid = u16::try_from(nodes[0].nid).map_err(InvalidParameter::from)?;
     let total_inodes = nodes.len() as u64;
     let mut uuid = [0u8; 16];
-    uuid.copy_from_slice(&item.metadata.root.hash.as_bytes()[..16]);
+    uuid.copy_from_slice(&root_digest.as_bytes()[..16]);
 
     let sb = &mut image[EROFS_SUPER_OFFSET..EROFS_SUPER_OFFSET + EROFS_SUPER_SIZE];
     sb[0..4].copy_from_slice(&EROFS_SUPER_MAGIC_V1.to_le_bytes());
@@ -1366,5 +1511,49 @@ mod tests {
             links,
             [("bin/hi", "hello"), ("lib/long", long_target.as_str())]
         );
+    }
+
+    #[test]
+    fn composefs_erofs_from_entries_supports_uxp_cids_empty_dirs_and_mtimes() {
+        let root_cid = crate::hash::hash(b"uxp-root-dir-cid");
+        let bin_cid = crate::hash::hash(b"uxp-file-node-cid-1");
+        let entries = vec![
+            ComposefsEntry::Directory {
+                relative_path: "var/empty".to_string(),
+                mtime_sec: Some(1_700_000_000),
+            },
+            ComposefsEntry::File {
+                relative_path: "bin/app".to_string(),
+                size: 8192,
+                blob_hash: bin_cid,
+                executable: true,
+                mtime_sec: Some(1_700_000_042),
+            },
+            ComposefsEntry::Symlink {
+                relative_path: "bin/run".to_string(),
+                target: "app".to_string(),
+                mtime_sec: Some(1_700_000_099),
+            },
+        ];
+
+        let (image, info) =
+            build_composefs_erofs_from_entries(&root_cid, entries, &ComposefsOptions::default())
+                .unwrap();
+        let inspected = inspect_composefs_erofs(&image).unwrap();
+        assert_eq!(inspected, info);
+        // root + bin + var + var/empty + bin/app + bin/run = 6 inodes
+        assert_eq!(info.total_inodes, 6);
+        assert_eq!(info.files.len(), 1);
+        assert_eq!(info.files[0].relative_path, "bin/app");
+        assert_eq!(info.files[0].blob_hash, bin_cid);
+        assert!(info.files[0].executable);
+        let hex = bin_cid.to_string();
+        assert_eq!(
+            info.files[0].redirect_path.as_deref(),
+            Some(format!("/{}/{hex}", &hex[..2]).as_str())
+        );
+        assert_eq!(info.symlinks.len(), 1);
+        assert_eq!(info.symlinks[0].relative_path, "bin/run");
+        assert_eq!(info.symlinks[0].target, "app");
     }
 }

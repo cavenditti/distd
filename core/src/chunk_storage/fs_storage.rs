@@ -3461,7 +3461,7 @@ impl FsStorage {
 
     /// Compute the content-addressed BLAKE3 Merkle root hash of a file's chunk sequence.
     pub fn file_blob_hash(file_chunks: &[ChunkInfo]) -> Result<Hash, Error> {
-        super::prepared_tree(file_chunks).map(|info| info.hash)
+        super::file_blob_hash(file_chunks)
     }
 
     /// Root directory of the content-addressed whole-file blob store (`.distd-activation-v1/blobs`).
@@ -3473,8 +3473,7 @@ impl FsStorage {
     /// Relative path `<2-hex-prefix>/<blob_hash_hex>` within the CAS blob store.
     #[must_use]
     pub fn cas_blob_relative_path(blob_hash: &Hash) -> PathBuf {
-        let hex = blob_hash.to_string();
-        Path::new(&hex[..2]).join(&hex)
+        super::cas_blob_relative_path(blob_hash)
     }
 
     /// Full path to a content-addressed file blob in `.distd-activation-v1/blobs/<prefix>/<hash>`.

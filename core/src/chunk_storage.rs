@@ -34,6 +34,18 @@ fn next_received_backing_id_from(counter: &AtomicU64) -> u64 {
         .unwrap_or_else(|_| panic!("received chunk backing identity space exhausted"))
 }
 
+/// Compute the content-addressed BLAKE3 Merkle root hash of a file's legacy chunk sequence.
+pub fn file_blob_hash(file_chunks: &[ChunkInfo]) -> Result<Hash, Error> {
+    prepared_tree(file_chunks).map(|info| info.hash)
+}
+
+/// Relative path `<2-hex-prefix>/<blob_hash_hex>` within a sharded CAS blob store.
+#[must_use]
+pub fn cas_blob_relative_path(blob_hash: &Hash) -> PathBuf {
+    let hex = blob_hash.to_string();
+    std::path::Path::new(&hex[..2]).join(&hex)
+}
+
 fn prepared_tree(chunks: &[ChunkInfo]) -> Result<ChunkInfo, Error> {
     let mut partials = chunks.to_vec();
     if partials.is_empty() {

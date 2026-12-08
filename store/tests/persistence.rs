@@ -160,3 +160,152 @@ fn durable_dependencies_keep_transport_alive_across_restart() {
     assert_eq!(store.collect().unwrap(), 1);
     assert!(store.generation(&transport_id).is_err());
 }
+
+#[tokio::test]
+async fn uxp_directory_projection_builds_composefs_and_fetches_chunks_lazily() {
+    use distd_core::composefs::{inspect_composefs_erofs, ComposefsOptions};
+    use distd_store::{
+        lazy::{ChunkFetcher, FetchedChunk, LazyLimits, LazyTraffic},
+        mount::{MountNode, MountTree},
+        ChunkRef,
+    };
+    use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc};
+
+    struct MapFetcher(BTreeMap<Address, Vec<u8>>);
+    impl ChunkFetcher for MapFetcher {
+        fn fetch_chunk(
+            &self,
+            chunk: ChunkRef,
+        ) -> Pin<Box<dyn Future<Output = std::io::Result<FetchedChunk>> + Send + '_>> {
+            let found = self.0.get(&chunk.address).cloned();
+            Box::pin(async move {
+                let bytes = found.ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::NotFound, "missing remote chunk")
+                })?;
+                let wire_bytes = bytes.len() as u64 + 48;
+                Ok(FetchedChunk { bytes, wire_bytes })
+            })
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path()).unwrap();
+
+    let mut payload = vec![0u8; 320_000];
+    blake3::Hasher::new()
+        .update(b"uxp-lazy-file")
+        .finalize_xof()
+        .fill(&mut payload);
+
+    let file_tree = uxp_store::file::build_from_bytes(Profile::Fixed64k, &payload);
+    let empty_dir = uxp_store::dir::build(Vec::new()).unwrap();
+    let bin_dir = uxp_store::dir::build(vec![
+        uxp_store::dir::Entry {
+            name: "hello".to_string(),
+            mtime: 1,
+            kind: uxp_store::dir::Kind::File {
+                cid: file_tree.root,
+                size: payload.len() as u64,
+                executable: true,
+            },
+        },
+        uxp_store::dir::Entry {
+            name: "sh".to_string(),
+            mtime: 1,
+            kind: uxp_store::dir::Kind::Symlink {
+                target: "hello".to_string(),
+            },
+        },
+    ])
+    .unwrap();
+    let root_dir = uxp_store::dir::build(vec![
+        uxp_store::dir::Entry {
+            name: "bin".to_string(),
+            mtime: 1,
+            kind: uxp_store::dir::Kind::Directory { cid: bin_dir.root },
+        },
+        uxp_store::dir::Entry {
+            name: "empty".to_string(),
+            mtime: 1,
+            kind: uxp_store::dir::Kind::Directory {
+                cid: empty_dir.root,
+            },
+        },
+    ])
+    .unwrap();
+
+    // Stage ONLY metadata nodes in the local store; keep chunk payloads remote!
+    let stage = store.stage().unwrap();
+    for node in &file_tree.nodes {
+        stage.put(Scheme::UxpFileNodeV1, &node.bytes).unwrap();
+    }
+    for dir in [&empty_dir, &bin_dir, &root_dir] {
+        for node in &dir.nodes {
+            stage.put(Scheme::UxpDirNodeV1, &node.bytes).unwrap();
+        }
+    }
+    let mut remote_chunks = BTreeMap::new();
+    let mut cursor = 0usize;
+    for child in uxp_store::chunker::chunks(Profile::Fixed64k, &payload) {
+        let len = child.size as usize;
+        let slice = payload[cursor..cursor + len].to_vec();
+        cursor += len;
+        let addr = Address::of(Scheme::Blake3V1, &slice);
+        assert_eq!(addr.digest, child.id);
+        stage.reference(addr).unwrap();
+        remote_chunks.insert(addr, slice);
+    }
+    let generation = stage.publish("uxp-os", Vec::new()).unwrap();
+
+    let fetcher: Arc<dyn ChunkFetcher> = Arc::new(MapFetcher(remote_chunks));
+    let limits = Arc::new(LazyLimits::default());
+    let traffic = Arc::new(LazyTraffic::default());
+
+    let mount_tree = MountTree::from_uxp_directory(
+        generation.clone(),
+        root_dir.root,
+        fetcher,
+        limits,
+        traffic.clone(),
+    )
+    .unwrap();
+
+    let erofs = mount_tree
+        .build_composefs_erofs(&ComposefsOptions::default())
+        .unwrap();
+    let info = inspect_composefs_erofs(&erofs).unwrap();
+    assert_eq!(info.files.len(), 1);
+    assert_eq!(info.files[0].relative_path, "bin/hello");
+    assert_eq!(info.files[0].blob_hash, file_tree.root.into());
+    assert!(info.files[0].executable);
+    assert_eq!(info.symlinks.len(), 1);
+    assert_eq!(info.symlinks[0].relative_path, "bin/sh");
+    assert_eq!(
+        traffic.snapshot().0,
+        0,
+        "no chunks fetched at metadata stage"
+    );
+
+    let hello_file = mount_tree
+        .nodes
+        .iter()
+        .find_map(|n| match n {
+            MountNode::File {
+                relative_path,
+                file,
+                ..
+            } if relative_path == "bin/hello" => Some(file.clone()),
+            _ => None,
+        })
+        .unwrap();
+
+    // Read a 100-byte slice inside chunk #2 (offset 135_000): fetches only 1 x 64 KiB chunk!
+    let slice = hello_file.read_at(135_000, 100).await.unwrap();
+    assert_eq!(slice, &payload[135_000..135_100]);
+    assert_eq!(traffic.snapshot().0, 65_536);
+
+    // Re-reading the same range hits the persistent generation cache with 0 network bytes.
+    let slice2 = hello_file.read_at(135_000, 100).await.unwrap();
+    assert_eq!(slice2, &payload[135_000..135_100]);
+    assert_eq!(traffic.snapshot().0, 65_536);
+}

@@ -3,6 +3,8 @@
 //! Authentication belongs to adapters. A generation is a local reachability
 //! capability, never a substitute for a publisher signature or a UXP handle.
 pub mod identity;
+pub mod lazy;
+pub mod mount;
 pub mod uxp;
 pub use identity::{Address, ChunkRef, Digest, FilePlan, Profile, Scheme};
 

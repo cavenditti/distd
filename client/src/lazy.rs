@@ -1,4 +1,6 @@
-//! Persistent, revision-bound lazy reads. No artifact activation is performed.
+//! Persistent, revision-bound lazy reads over [`distd_store::lazy`].
+//! No artifact activation is performed.
+
 use crate::{
     server::{
         accepted::{Accepted, Retained},
@@ -7,64 +9,77 @@ use crate::{
     session::AuthenticatedSession,
 };
 use distd_core::{
+    chunk_storage::file_blob_hash,
     chunks::ChunkInfo,
     durable_state::{read_enveloped_state, replace_enveloped_state, DurableStateKind},
     item::{EntryKind, Item},
 };
-use distd_store::{Address, Generation, Scheme, Store};
-use std::{
-    io,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
-    },
+use distd_store::{
+    lazy::{ChunkFetcher, FetchedChunk, LazyLimits, LazyTraffic},
+    mount::{MountNode, MountTree},
+    Address, ChunkRef, Generation, Scheme, Store,
 };
-use tokio::sync::{Mutex, Semaphore};
+use std::{future::Future, io, pin::Pin, sync::Arc};
+
+pub use distd_store::lazy::LazyFile;
 
 const MAX_ADMISSION: u64 = 64 * 1024 * 1024;
-pub(crate) struct Limits {
-    permits: Semaphore,
-    stripes: Vec<Mutex<()>>,
-}
-impl Limits {
-    pub(crate) fn new() -> Self {
-        Self {
-            permits: Semaphore::new(4),
-            stripes: (0..64).map(|_| Mutex::new(())).collect(),
-        }
-    }
+
+struct DswpFetcher {
+    accepted: Accepted,
+    server: Server,
 }
 
-#[derive(Default)]
-struct Traffic {
-    payload: AtomicU64,
-    wire: AtomicU64,
+impl ChunkFetcher for DswpFetcher {
+    fn fetch_chunk(
+        &self,
+        chunk: ChunkRef,
+    ) -> Pin<Box<dyn Future<Output = io::Result<FetchedChunk>> + Send + '_>> {
+        Box::pin(async move {
+            let info = ChunkInfo {
+                hash: chunk.address.digest.into(),
+                size: chunk.size,
+            };
+            let (mut pairs, wire_bytes) = self
+                .server
+                .fetch_accepted(&self.accepted, &[info])
+                .await
+                .map_err(io::Error::other)?;
+            let (_, bytes) = pairs
+                .pop()
+                .ok_or_else(|| invalid("missing requested chunk"))?;
+            Ok(FetchedChunk {
+                bytes: bytes.as_ref().to_vec(),
+                wire_bytes,
+            })
+        })
+    }
 }
 
 #[derive(Clone)]
 pub struct LazyRevision {
     accepted: Accepted,
-    server: Server,
+    fetcher: Arc<dyn ChunkFetcher>,
     generation: Generation,
-    limits: Arc<Limits>,
-    traffic: Arc<Traffic>,
-}
-
-#[derive(Clone)]
-pub struct LazyFile {
-    revision: LazyRevision,
-    chunks: Arc<Vec<ChunkInfo>>,
-    ends: Arc<Vec<u64>>,
-    size: u64,
+    limits: Arc<LazyLimits>,
+    traffic: Arc<LazyTraffic>,
 }
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
+
 fn address(chunk: &ChunkInfo) -> Address {
     Address {
         scheme: Scheme::DistdTreeV1,
         digest: chunk.hash.into(),
+    }
+}
+
+fn chunk_ref(chunk: &ChunkInfo) -> ChunkRef {
+    ChunkRef {
+        address: address(chunk),
+        size: chunk.size,
     }
 }
 
@@ -150,9 +165,13 @@ impl AuthenticatedSession {
     }
 
     fn lazy_handle(&self, accepted: Accepted, generation: Generation) -> LazyRevision {
+        let fetcher: Arc<dyn ChunkFetcher> = Arc::new(DswpFetcher {
+            accepted: accepted.clone(),
+            server: self.client.server.clone(),
+        });
         LazyRevision {
             accepted,
-            server: self.client.server.clone(),
+            fetcher,
             generation,
             limits: self.lazy_limits.clone(),
             traffic: Arc::default(),
@@ -161,26 +180,85 @@ impl AuthenticatedSession {
 }
 
 impl LazyRevision {
+    #[must_use]
     pub fn item(&self) -> &Item {
         &self.accepted.item
     }
+
+    #[must_use]
     pub fn generation(&self) -> Generation {
         self.generation.clone()
     }
+
+    #[must_use]
     pub fn generation_id(&self) -> &str {
         self.generation.id()
     }
+
+    #[must_use]
+    pub fn fetcher(&self) -> Arc<dyn ChunkFetcher> {
+        self.fetcher.clone()
+    }
+
+    #[must_use]
+    pub fn limits(&self) -> Arc<LazyLimits> {
+        self.limits.clone()
+    }
+
+    #[must_use]
+    pub fn traffic_counter(&self) -> Arc<LazyTraffic> {
+        self.traffic.clone()
+    }
+
     /// Verified payload and sync response wire bytes fetched by this handle.
+    #[must_use]
     pub fn traffic(&self) -> (u64, u64) {
-        (
-            self.traffic.payload.load(Ordering::Relaxed),
-            self.traffic.wire.load(Ordering::Relaxed),
-        )
+        self.traffic.snapshot()
     }
 
     pub fn open_file(&self, relative_path: Option<&str>) -> io::Result<LazyFile> {
+        let chunks = self.file_chunks(relative_path)?;
+        LazyFile::new(
+            self.generation.clone(),
+            self.fetcher.clone(),
+            self.limits.clone(),
+            self.traffic.clone(),
+            chunks,
+        )
+    }
+
+    /// Fetch and verify a file's raw chunk sequence on demand without writing a
+    /// duplicate [`Scheme::DistdTreeV1`] cache record into this transport generation
+    /// when a consumer caches the verified bytes under its own typed generation.
+    pub async fn read_uncached_file(&self, relative_path: Option<&str>) -> io::Result<Vec<u8>> {
+        let chunks = self.file_chunks(relative_path)?;
+        let mut out = Vec::new();
+        for chunk in chunks {
+            if chunk.size == 0 {
+                continue;
+            }
+            if let Some(resident) = self.generation.read(chunk.address)? {
+                if resident.len() as u64 != chunk.size {
+                    return Err(invalid("cached chunk size mismatch"));
+                }
+                out.extend_from_slice(&resident);
+                continue;
+            }
+            let fetched = self.fetcher.fetch_chunk(chunk.clone()).await?;
+            if fetched.bytes.len() as u64 != chunk.size {
+                return Err(invalid("fetched chunk size mismatch"));
+            }
+            chunk.address.verify(&fetched.bytes)?;
+            self.traffic
+                .record_fetch(fetched.bytes.len() as u64, fetched.wire_bytes);
+            out.extend_from_slice(&fetched.bytes);
+        }
+        Ok(out)
+    }
+
+    fn file_chunks(&self, relative_path: Option<&str>) -> io::Result<Vec<ChunkRef>> {
         let item = self.item();
-        let chunks = if let Some(path) = relative_path {
+        if let Some(path) = relative_path {
             let entry = item
                 .manifest
                 .entries
@@ -190,129 +268,72 @@ impl LazyRevision {
             if matches!(entry.kind, EntryKind::Symlink { .. }) {
                 return Err(invalid("cannot read a symlink as a file"));
             }
-            item.chunks[entry.chunk_range.0 as usize..entry.chunk_range.1 as usize].to_vec()
+            Ok(
+                item.chunks[entry.chunk_range.0 as usize..entry.chunk_range.1 as usize]
+                    .iter()
+                    .map(chunk_ref)
+                    .collect(),
+            )
         } else {
             if !item.manifest.entries.is_empty() {
                 return Err(invalid("directory requires a relative file path"));
             }
-            item.chunks.clone()
-        };
-        let mut size = 0u64;
-        let ends = chunks
-            .iter()
-            .map(|chunk| {
-                size += chunk.size;
-                size
-            })
-            .collect();
-        Ok(LazyFile {
-            revision: self.clone(),
-            chunks: Arc::new(chunks),
-            ends: Arc::new(ends),
-            size,
-        })
+            Ok(item.chunks.iter().map(chunk_ref).collect())
+        }
     }
 
-    async fn chunk(&self, chunk: ChunkInfo) -> io::Result<Vec<u8>> {
-        let stripe = chunk.hash.as_bytes()[0] as usize % self.limits.stripes.len();
-        let _coalesced = self.limits.stripes[stripe].lock().await;
-        let _permit = self
-            .limits
-            .permits
-            .acquire()
-            .await
-            .map_err(io::Error::other)?;
-        let generation = self.generation.clone();
-        let resident = tokio::task::spawn_blocking(move || generation.read(address(&chunk)))
-            .await
-            .map_err(io::Error::other)??;
-        if let Some(bytes) = resident {
-            if bytes.len() as u64 != chunk.size {
-                return Err(invalid("cached chunk size mismatch"));
+    /// Project this authenticated revision into a transport-independent [`MountTree`].
+    pub fn mount_tree(&self) -> io::Result<MountTree> {
+        let item = self.item();
+        let mut nodes = Vec::new();
+        if item.manifest.entries.is_empty() {
+            let file_name = item
+                .metadata
+                .path
+                .file_name()
+                .and_then(|os| os.to_str())
+                .unwrap_or("content")
+                .to_owned();
+            let blob_hash: [u8; 32] = file_blob_hash(&item.chunks)
+                .map_err(io::Error::other)?
+                .into();
+            nodes.push(MountNode::File {
+                relative_path: file_name,
+                blob_hash,
+                executable: false,
+                mtime_sec: None,
+                file: self.open_file(None)?,
+            });
+        } else {
+            for entry in &item.manifest.entries {
+                match &entry.kind {
+                    EntryKind::Symlink { target } => {
+                        nodes.push(MountNode::Symlink {
+                            relative_path: entry.relative_path.clone(),
+                            target: target.clone(),
+                            mtime_sec: None,
+                        });
+                    }
+                    EntryKind::Regular | EntryKind::Executable => {
+                        let chunks = &item.chunks
+                            [entry.chunk_range.0 as usize..entry.chunk_range.1 as usize];
+                        let blob_hash: [u8; 32] =
+                            file_blob_hash(chunks).map_err(io::Error::other)?.into();
+                        nodes.push(MountNode::File {
+                            relative_path: entry.relative_path.clone(),
+                            blob_hash,
+                            executable: entry.kind == EntryKind::Executable,
+                            mtime_sec: None,
+                            file: self.open_file(Some(&entry.relative_path))?,
+                        });
+                    }
+                }
             }
-            return Ok(bytes);
         }
-        let (mut pairs, wire) = self
-            .server
-            .fetch_accepted(&self.accepted, &[chunk])
-            .await
-            .map_err(io::Error::other)?;
-        let (_, bytes) = pairs
-            .pop()
-            .ok_or_else(|| invalid("missing requested chunk"))?;
-        let bytes = bytes.as_ref().to_vec();
-        let generation = self.generation.clone();
-        let bytes = tokio::task::spawn_blocking(move || {
-            generation.cache(address(&chunk), &bytes)?;
-            Ok::<_, io::Error>(bytes)
+        Ok(MountTree {
+            generation: self.generation.clone(),
+            root_digest: item.metadata.root.hash.into(),
+            nodes,
         })
-        .await
-        .map_err(io::Error::other)??;
-        self.traffic
-            .payload
-            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-        self.traffic.wire.fetch_add(wire, Ordering::Relaxed);
-        Ok(bytes)
-    }
-}
-
-impl LazyFile {
-    pub fn len(&self) -> u64 {
-        self.size
-    }
-    pub fn is_empty(&self) -> bool {
-        self.size == 0
-    }
-    /// Return a verified sealed Linux snapshot only when every chunk is resident.
-    /// Larger files retain bounded lazy reads. No network request occurs here.
-    #[cfg(target_os = "linux")]
-    pub fn resident_snapshot(&self) -> io::Result<Option<std::fs::File>> {
-        use rustix::fs::{fcntl_add_seals, memfd_create, MemfdFlags, SealFlags};
-        use std::io::{Seek, Write};
-        if self.size > 16 * 1024 * 1024 {
-            return Ok(None);
-        }
-        let mut file = std::fs::File::from(memfd_create(
-            "distd-lazy",
-            MemfdFlags::ALLOW_SEALING | MemfdFlags::CLOEXEC,
-        )?);
-        for chunk in self.chunks.iter() {
-            let Some(bytes) = self.revision.generation.read(address(chunk))? else {
-                return Ok(None);
-            };
-            if bytes.len() as u64 != chunk.size {
-                return Err(invalid("resident chunk size mismatch"));
-            }
-            file.write_all(&bytes)?;
-        }
-        fcntl_add_seals(
-            &file,
-            SealFlags::WRITE | SealFlags::GROW | SealFlags::SHRINK | SealFlags::SEAL,
-        )?;
-        file.rewind()?;
-        Ok(Some(file))
-    }
-
-    /// Bounded range read. The prepared index avoids whole-manifest work per miss.
-    pub async fn read_at(&self, offset: u64, length: usize) -> io::Result<Vec<u8>> {
-        if length > 4 * 1024 * 1024 {
-            return Err(invalid("read exceeds 4 MiB"));
-        }
-        if offset >= self.size || length == 0 {
-            return Ok(Vec::new());
-        }
-        let end = offset.saturating_add(length as u64).min(self.size);
-        let mut index = self.ends.partition_point(|&at| at <= offset);
-        let mut result = Vec::with_capacity((end - offset) as usize);
-        let mut at = offset;
-        while at < end {
-            let start = if index == 0 { 0 } else { self.ends[index - 1] };
-            let next = self.ends[index].min(end);
-            let bytes = self.revision.chunk(self.chunks[index]).await?;
-            result.extend_from_slice(&bytes[(at - start) as usize..(next - start) as usize]);
-            at = next;
-            index += 1;
-        }
-        Ok(result)
     }
 }

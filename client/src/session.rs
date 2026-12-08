@@ -54,7 +54,7 @@ impl BlobChunkSource for AuthenticatedRevision {
 /// Each download refreshes the catalog, then binds to that exact snapshot.
 pub struct AuthenticatedSession {
     pub(crate) accepted_directory: PathBuf,
-    pub(crate) lazy_limits: Arc<crate::lazy::Limits>,
+    pub(crate) lazy_limits: Arc<distd_store::lazy::LazyLimits>,
     pub(crate) client: Client<FsStorage>,
     // Prevent separate embedded sessions/processes from racing the same disk
     // state or activation tree. OS locks release even on a crashed process.
@@ -100,7 +100,7 @@ impl AuthenticatedSession {
         .await??;
         Ok(Self {
             accepted_directory,
-            lazy_limits: Arc::new(crate::lazy::Limits::new()),
+            lazy_limits: Arc::new(distd_store::lazy::LazyLimits::default()),
             client: Client::new(storage, settings, state).await?,
             _state_lease: state_lease,
             _content_lease: content_lease,

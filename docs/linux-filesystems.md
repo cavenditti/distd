@@ -1,12 +1,17 @@
 # Linux filesystem frontends
 
-Enable `distd_client`'s optional `fuse` feature and call `mount::mount` with an
-already authenticated `LazyRevision`, an empty mount directory and shared
-`Statistics`. Call it from a live multithreaded Tokio runtime. Keep the returned
-session alive; call `umount_and_join` for explicit teardown. The mount owns its
-immutable generation pin. Direct mounts expose the manifest tree (a single-file
-artifact is named `content`). Mounts are read-only, nodev and nosuid and do not
-switch the persistent current generation.
+Enable `distd_store`'s (or `distd_client`'s) optional `fuse` feature to mount
+verified lazy trees on Linux. `distd_store::mount` accepts any transport-agnostic
+`MountTree` (built either from a `UXP-STORE` `UxpDirNodeV1` directory closure via
+`MountTree::from_uxp_directory` or from an authenticated `distd_client`
+`LazyRevision::mount_tree`), while `distd_client::mount` keeps its thin
+`LazyRevision` convenience wrappers. Call `mount::mount` from a live
+multithreaded Tokio runtime with an empty mount directory and shared
+`Statistics`. Keep the returned session alive; call `umount_and_join` for
+explicit teardown. The mount owns its immutable generation pin. Direct mounts
+expose the projected tree (a single-file `distd` artifact is named `content`).
+Mounts are read-only, nodev and nosuid and do not switch the persistent current
+generation.
 
 Cold reads use the bounded authenticated lazy reader. On open, completely
 resident files up to 16 MiB can be copied into sealed, verified memfds. The mount
