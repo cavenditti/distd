@@ -45,6 +45,3 @@ tempfile = "3"
 
 [features]
 fuse = ["distd_store/fuse"]
-
-[target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1.1", features = ["fs"] }

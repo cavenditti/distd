@@ -68,7 +68,7 @@ export DISTD_PUBLISHER_PUBLIC_KEY='<64-lowercase-hex Ed25519 public key>'
 export DISTD_PUBLISHER_PUBLIC_KEYS="$DISTD_PUBLISHER_PUBLIC_KEY"
 export DISTD_PUBLISHER_SIGNATURE='<128-lowercase-hex detached Ed25519 signature>'
 export DISTD_SERVER_STATE_DIR="$PWD/.distd-server-state"
-export DISTD_STORAGE=fs
+export DISTD_STORAGE=store
 export DISTD_STORAGE_ROOT="$PWD/.distd-server-storage"
 export DISTD_PUBLICATION_MEMORY_MIB=512
 export DISTD_PUBLICATION_BODY_TIMEOUT_SECS=600
@@ -109,11 +109,11 @@ Remote metadata never selects the client destination. Absolute paths, `..`, and
 symbolic-link components are rejected by filesystem storage.
 
 `get --lazy` performs the same publisher and rollback verification but fetches
-no payload. It records the revision under `.distd-activation-v1/lazy/` and
+no payload. It records a metadata-only generation in `.distd-store-v1/` and
 prints the path of a content-addressed composefs EROFS image in
-`.distd-activation-v1/composefs/`. Every file in the image redirects to its
-whole-file blob in `.distd-activation-v1/blobs`, which on-demand hydration
-fills in later:
+`.distd-store-v1/composefs/`. Every file in the image redirects to its
+sharded CAS path, served on demand by `distd_store::mount` (`FUSE_PASSTHROUGH`
++ `OverlayFS(image::data)`):
 
 ```bash
 cargo run -p distd_client -- get --lazy artifact-id local/path

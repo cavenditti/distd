@@ -46,7 +46,8 @@ pub fn cas_blob_relative_path(blob_hash: &Hash) -> PathBuf {
     std::path::Path::new(&hex[..2]).join(&hex)
 }
 
-fn prepared_tree(chunks: &[ChunkInfo]) -> Result<ChunkInfo, Error> {
+/// Compute the root [`ChunkInfo`] (`hash` + total `size`) of a leaf chunk sequence.
+pub fn prepared_tree(chunks: &[ChunkInfo]) -> Result<ChunkInfo, Error> {
     let mut partials = chunks.to_vec();
     if partials.is_empty() {
         return Err(Error::MissingData);
@@ -167,7 +168,8 @@ pub fn validate_revision_metadata(item: &Item) -> Result<ChunkInfo, Error> {
             ));
         }
         if canonical.components().next().is_some_and(|component| {
-            component.as_os_str() == std::ffi::OsStr::new(".distd-revisions-v1")
+            component.as_os_str() == std::ffi::OsStr::new(".distd-store-v1")
+                || component.as_os_str() == std::ffi::OsStr::new(".distd-revisions-v1")
                 || component.as_os_str() == std::ffi::OsStr::new(".distd-activation-v1")
         }) {
             return Err(invalid_committed_revision(
@@ -237,7 +239,8 @@ fn validate_revision_authority(artifact_id: &str, path: &PathBuf) -> Result<Path
         ));
     }
     if path.components().next().is_some_and(|component| {
-        component.as_os_str() == ".distd-revisions-v1"
+        component.as_os_str() == ".distd-store-v1"
+            || component.as_os_str() == ".distd-revisions-v1"
             || component.as_os_str() == ".distd-activation-v1"
     }) {
         return Err(Error::Other(
@@ -375,12 +378,9 @@ impl PartialEq for ReceivedChunk {
 impl Eq for ReceivedChunk {}
 
 pub mod cas;
-pub mod fs_storage;
 pub mod hashmap_storage;
 pub mod node;
 pub mod node_stream;
-
-#[cfg(feature = "redb")]
 pub mod redb;
 
 use thiserror::Error;
@@ -684,7 +684,8 @@ pub trait ChunkStorage: HashTreeCapable<Arc<Node>, Error> {
                     ));
                 }
                 if relative_path.components().next().is_some_and(|component| {
-                    component.as_os_str() == std::ffi::OsStr::new(".distd-revisions-v1")
+                    component.as_os_str() == std::ffi::OsStr::new(".distd-store-v1")
+                        || component.as_os_str() == std::ffi::OsStr::new(".distd-revisions-v1")
                         || component.as_os_str() == std::ffi::OsStr::new(".distd-activation-v1")
                 }) {
                     return Err(Error::Other(
@@ -750,7 +751,8 @@ pub trait ChunkStorage: HashTreeCapable<Arc<Node>, Error> {
                 ));
             }
             if relative_path.components().next().is_some_and(|component| {
-                component.as_os_str() == std::ffi::OsStr::new(".distd-revisions-v1")
+                component.as_os_str() == std::ffi::OsStr::new(".distd-store-v1")
+                    || component.as_os_str() == std::ffi::OsStr::new(".distd-revisions-v1")
                     || component.as_os_str() == std::ffi::OsStr::new(".distd-activation-v1")
             }) {
                 return Err(Error::Other(

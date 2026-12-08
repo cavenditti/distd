@@ -21,15 +21,20 @@ locally. Snix directory metadata remains independent of UXP names and mtimes.
 ## Storage lifetime
 
 `Store::stage` creates an upload scope. `Stage::ingest` streams data through a
-1 MiB window, stores verified chunks and canonical file nodes, and returns a
-file plan. `Stage::reference` supports metadata-only lazy generations.
-`Stage::publish` atomically publishes immutable references and switches the
-named namespace. Publication never activates files on the host filesystem.
+1 MiB window, batches `redb` commits per 16 MiB window (`Stage::put_many` /
+`Stage::put_addressed`), stores small objects (`< 64 KiB`) inline in
+`store-v1.redb` and larger chunks (`>= 64 KiB`) in immutable `0400` sharded
+files under `<root>/blobs/<2-hex>/<blake3>`, and returns a file plan.
+`Stage::reference` supports metadata-only lazy generations. `Stage::publish`
+atomically publishes immutable references and switches the named namespace.
+Publication never activates files on the host filesystem.
 
 Published generations are retained by default. `Store::retain(id, false)` makes
 a superseded generation eligible for collection; current namespace roots and
 live `Generation` reader/mount handles still protect it. GC is transactional
-and considers all consumers, uploads and durable generation dependencies. A normal upload drop aborts staging.
+across `redb` records, sharded `blobs/`, and materialized whole-file
+`passthrough/` backings, considering all consumers, uploads and durable
+generation dependencies. A normal upload drop aborts staging.
 After a process crash, `uploads` lists interrupted scopes for explicit recovery
 or `abandon_upload`; they are conservatively retained until abandoned.
 
@@ -37,8 +42,7 @@ Every read checks reachability before consulting the cache, then verifies the
 stored content digest. This is a local scope boundary, not network
 authorization. Protocol adapters must still check publisher admission or UXP
 capabilities. `materialize` creates a private verified copy, so mutable clients
-cannot change CAS bytes through hard links. Its returned FD is not a kernel
-passthrough registration or a promise of filesystem-level immutability.
+cannot change CAS bytes through hard links.
 
 ## Transport-agnostic lazy hydration & mounts
 
@@ -47,13 +51,18 @@ transfers and 64 single-flight coalescing stripes by default), `LazyTraffic`,
 and `LazyFile`. Protocol adapters (`distd_client`'s DSWP `LazyRevision`, a
 `UXP-STORE` `GET` client, or Snix) supply a `ChunkFetcher` while sharing
 binary-searched 4 MiB range reads, persistent `Generation` verification/caching,
-and Linux sealed-memfd snapshots.
+and verified on-disk `FUSE_PASSTHROUGH` backing files (`Generation::passthrough_backing`)
+with automatic sealed-`memfd` fallback inside nested `OverlayFS` containers.
 
 `distd_core::composefs::build_composefs_erofs_from_entries` generalizes EROFS v1
 metadata generation over `ComposefsEntry` (`Directory`, `File`, `Symlink` with
 optional per-entry `mtime`), and `distd_store::mount` (`MountTree`, including
 `MountTree::from_uxp_directory`) provides transport-independent read-only FUSE
 passthrough and `OverlayFS(image::data)` mounts behind `distd_store/fuse`.
+
+`distd_store::client_store::ClientStore` and `distd_store::server_storage::ServerStorage`
+replace the retired legacy `FsStorage` engine on `distd_client`,
+`AuthenticatedSession`, and `distd_server` (`DISTD_STORAGE=store` / `"fs"`).
 
 ## Revision-bound lazy client
 
@@ -108,12 +117,14 @@ the caller's authenticated session/capability layer.
 
 ## Native file integrity
 
-Legacy FsStorage native opens verify every original chunk and copy the verified
-bytes to a Linux memfd sealed against writes, resizing and removal of seals.
-Reopening a same-size corrupted candidate fails; an already returned descriptor
-continues to contain the original bytes. Other platforms use verifying chunk
-reads. `has_cas_blob` is only a presence/size hint.
-
-The older `LazyBlobHydrator` now keeps at most 8 MiB of fetched payload and fetches
-one missing chunk at a time, including whole-file materialization. The shared
-store lazy path already uses persistent storage and bounded active reads.
+`Generation::passthrough_backing` returns a verified read-only (`0400`) on-disk
+file descriptor suitable for kernel `FUSE_PASSTHROUGH` across files of any size:
+single-chunk external blobs (`>= 64 KiB`) reuse their verified shard under
+`<root>/blobs/<2-hex>/<blake3>`, while multi-chunk files materialize a verified
+whole-file backing under `<root>/passthrough/<2-hex>/<plan_id>` indexed by flat
+BLAKE3 digest in `passthrough-v1` and reclaimed transactionally by `Store::collect()`.
+Same-size tampering is detected by BLAKE3 verification before registration and
+fails closed with `EIO`. When the store root itself sits on a stacked container
+filesystem (`OverlayFS` with `s_stack_depth >= 1`) that Linux rejects for
+`FUSE_DEV_IOC_BACKING_OPEN`, `distd_store::mount` automatically falls back to a
+sealed depth-0 Linux `memfd`.

@@ -5,14 +5,12 @@ use std::{
 };
 
 use distd_core::{
-    blob::BlobChunkSource,
-    chunk_storage::{
-        fs_storage::{FsStorage, FsStorageCacheConfig},
-        node::ArcChunk,
-    },
-    chunks::ChunkInfo,
-    item::Item,
+    blob::BlobChunkSource, chunk_storage::node::ArcChunk, chunks::ChunkInfo, item::Item,
     metadata::Item as ItemMetadata,
+};
+use distd_store::{
+    client_store::{read_generation_chunk, ClientStore},
+    Generation, Store,
 };
 
 use crate::{
@@ -21,15 +19,25 @@ use crate::{
 };
 
 /// A complete revision admitted by the configured publisher and rollback
-/// policies, then verified and committed by the existing streaming client.
+/// policies, then verified and committed into [`distd_store::Store`].
 /// Fields are private: callers cannot attach authentication to an arbitrary Item.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct AuthenticatedRevision {
     item: Arc<Item>,
     expected: ItemMetadata,
     authority: CanonicalServerUrl,
     certificate_pin: [u8; 32],
-    storage: Arc<FsStorage>,
+    generation: Generation,
+}
+
+impl std::fmt::Debug for AuthenticatedRevision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthenticatedRevision")
+            .field("item", &self.item)
+            .field("authority", &self.authority)
+            .field("generation_id", &self.generation.id())
+            .finish()
+    }
 }
 
 impl AuthenticatedRevision {
@@ -42,22 +50,27 @@ impl AuthenticatedRevision {
     pub fn authority(&self) -> &CanonicalServerUrl {
         &self.authority
     }
+
+    #[must_use]
+    pub fn generation(&self) -> &Generation {
+        &self.generation
+    }
 }
 
 impl BlobChunkSource for AuthenticatedRevision {
     fn read_chunk(&self, expected: &ChunkInfo) -> std::io::Result<ArcChunk> {
-        self.storage.read_chunk(expected)
+        read_generation_chunk(&self.generation, expected)
     }
 }
 
-/// Owns a production Client with private storage and no background fetch task.
+/// Owns a production Client with private [`distd_store::Store`] storage and no background fetch task.
 /// Each download refreshes the catalog, then binds to that exact snapshot.
 pub struct AuthenticatedSession {
     pub(crate) accepted_directory: PathBuf,
     pub(crate) lazy_limits: Arc<distd_store::lazy::LazyLimits>,
-    pub(crate) client: Client<FsStorage>,
+    pub(crate) client: Client,
     // Prevent separate embedded sessions/processes from racing the same disk
-    // state or activation tree. OS locks release even on a crashed process.
+    // state or content store. OS locks release even on a crashed process.
     _state_lease: std::fs::File,
     _content_lease: std::fs::File,
 }
@@ -66,7 +79,7 @@ impl AuthenticatedSession {
     /// Connect with an explicit TLS pin, enrollment token and required publisher
     /// allowlist. TOFU and unsigned compatibility are rejected before I/O.
     /// `settings.fsstorage.root` holds content; `state_directory` holds durable
-    /// trust, rollback watermarks and storage checkpoints. Neither is global.
+    /// trust and rollback watermarks. Neither is global.
     pub async fn connect(
         settings: Settings,
         state_directory: PathBuf,
@@ -90,11 +103,7 @@ impl AuthenticatedSession {
             let state_lease = exclusive_lease(&state_directory.join("session.lock"))?;
             let content_lease = exclusive_lease(&root.join(".distd-session.lock"))?;
             let state = ClientState::load_in(&state_directory)?;
-            let storage = FsStorage::with_state_directory(
-                root,
-                FsStorageCacheConfig::default(),
-                state_directory.join("storage"),
-            )?;
+            let storage = ClientStore::open(root)?;
             Ok::<_, ClientError>((storage, state, state_lease, content_lease))
         })
         .await??;
@@ -112,8 +121,13 @@ impl AuthenticatedSession {
         self.client.server.client_uuid()
     }
 
+    #[must_use]
+    pub fn store(&self) -> &Store {
+        self.client.storage.store()
+    }
+
     /// Refresh metadata, authenticate and eagerly download one complete revision
-    /// through the existing bounded QUIC → verified disk-pack → activation path.
+    /// through the bounded QUIC -> verified [`distd_store::Store`] generation path.
     /// Unchanged cached chunks participate in normal possession negotiation.
     pub async fn download(
         &mut self,
@@ -162,16 +176,21 @@ impl AuthenticatedSession {
                     .to_hex()
                     .as_str(),
             );
-        let item = self
+        let (item, generation) = self
             .client
-            .get_expected(expected.artifact_id.clone(), expected.clone(), &destination)
+            .get_expected_generation(
+                expected.artifact_id.clone(),
+                expected.clone(),
+                &destination,
+                false,
+            )
             .await?;
         Ok(AuthenticatedRevision {
             item: Arc::new(item),
             expected,
             authority,
             certificate_pin: self.client.server.certificate_pin(),
-            storage: self.client.storage.clone(),
+            generation,
         })
     }
 }

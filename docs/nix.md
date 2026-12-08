@@ -55,7 +55,7 @@ Add this flake as an input to your system flake, import
     enrollmentTokenFile = "/run/secrets/distd-enrollment";
     publishTokenFile = "/run/secrets/distd-publish";
     adminTokenFile = "/run/secrets/distd-admin";
-    storage = "fs";
+    storage = "store";
     openFirewall = true;
   };
 }

@@ -10,7 +10,7 @@ use bytes::Bytes;
 use distd_core::{
     blob::{BlobChunkSource, BlobReader, MissingChunk},
     chunk_storage::{
-        cas::CasStorage, fs_storage::FsStorage, hashmap_storage::HashMapStorage, node::ArcChunk,
+        cas::CasStorage, hashmap_storage::HashMapStorage, node::ArcChunk, redb::RedbStorage,
         ChunkStorage,
     },
     chunks::{ChunkAlgorithm, ChunkInfo},
@@ -359,21 +359,12 @@ fn check_reader(source: &dyn BlobChunkSource, item: &Item, expected: &[u8]) {
 }
 
 #[test]
-fn hashmap_and_filesystem_backends_read_without_materialization() {
+fn hashmap_backend_reads_without_materialization() {
     check_storage(&HashMapStorage::default());
-    let dir = TempDir::new();
-    let storage = FsStorage::new(dir.0.clone()).unwrap();
-    let item = check_storage(&storage);
-    assert!(!dir.0.join("logical.bin").exists());
-    drop(storage);
-    let reopened = FsStorage::new(dir.0.clone()).unwrap();
-    check_reader(&reopened, &item, b"abcdefghabcdefghij");
 }
 
-#[cfg(feature = "redb")]
 #[test]
 fn redb_reads_individual_chunks_without_a_committed_tree_and_after_reopen() {
-    use distd_core::chunk_storage::redb::RedbStorage;
     let dir = TempDir::new();
     let path = dir.0.join("chunks.redb");
     let storage = RedbStorage::new(&path).unwrap();

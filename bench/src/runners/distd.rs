@@ -1613,21 +1613,18 @@ mod tests {
         );
         assert_eq!(directory_snapshot(&destination), durable_before);
 
-        let reopened =
-            distd_core::chunk_storage::fs_storage::FsStorage::new(destination.clone()).unwrap();
-        let active = reopened
-            .open_active_revision(&destination.join("bench-untrusted"))
+        let reopened = distd_store::client_store::ClientStore::open(&destination).unwrap();
+        let (active_item, active_gen) = reopened
+            .active_for_path(&destination.join("bench-untrusted"))
             .unwrap()
             .expect("previous signed revision remains active after restart");
-        let mut restarted_bytes = Vec::new();
-        use std::io::Read as _;
-        active
-            .open_file()
-            .unwrap()
-            .read_to_end(&mut restarted_bytes)
+        reopened
+            .verify_generation_revision(&active_gen, &active_item)
             .unwrap();
-        assert_eq!(restarted_bytes, original);
-        assert!(reopened.chunk_cache_stats().invariants_hold);
+        assert_eq!(
+            fs::read(destination.join("bench-untrusted")).unwrap(),
+            original
+        );
 
         let server_output = runner.stop_server_and_collect_output();
         assert_eq!(
@@ -1709,38 +1706,33 @@ mod tests {
         assert_eq!(directory_snapshot(&destination), durable_before);
         assert_eq!(fs::read(&rollback_path).unwrap(), rollback_before);
 
-        let reopened =
-            distd_core::chunk_storage::fs_storage::FsStorage::new(destination.clone()).unwrap();
-        let active = reopened
-            .open_active_revision(&destination.join("bench-budget"))
+        let reopened = distd_store::client_store::ClientStore::open(&destination).unwrap();
+        let (active_item, active_gen) = reopened
+            .active_for_path(&destination.join("bench-budget"))
             .unwrap()
             .expect("previous revision remains active after budget rejection");
-        let mut restarted_bytes = Vec::new();
-        use std::io::Read as _;
-        active
-            .open_file()
-            .unwrap()
-            .read_to_end(&mut restarted_bytes)
+        reopened
+            .verify_generation_revision(&active_gen, &active_item)
             .unwrap();
-        assert_eq!(restarted_bytes, original);
-        assert!(reopened.chunk_cache_stats().invariants_hold);
-        drop(active);
+        assert_eq!(
+            fs::read(destination.join("bench-budget")).unwrap(),
+            original
+        );
+        drop(active_gen);
         drop(reopened);
 
-        let reopened_again =
-            distd_core::chunk_storage::fs_storage::FsStorage::new(destination.clone()).unwrap();
-        let active_again = reopened_again
-            .open_active_revision(&destination.join("bench-budget"))
+        let reopened_again = distd_store::client_store::ClientStore::open(&destination).unwrap();
+        let (active_item_again, active_gen_again) = reopened_again
+            .active_for_path(&destination.join("bench-budget"))
             .unwrap()
             .expect("previous revision remains active after a second budget-rejection restart");
-        let mut twice_restarted_bytes = Vec::new();
-        active_again
-            .open_file()
-            .unwrap()
-            .read_to_end(&mut twice_restarted_bytes)
+        reopened_again
+            .verify_generation_revision(&active_gen_again, &active_item_again)
             .unwrap();
-        assert_eq!(twice_restarted_bytes, original);
-        assert!(reopened_again.chunk_cache_stats().invariants_hold);
+        assert_eq!(
+            fs::read(destination.join("bench-budget")).unwrap(),
+            original
+        );
 
         let server_output = runner.stop_server_and_collect_output();
         assert_eq!(

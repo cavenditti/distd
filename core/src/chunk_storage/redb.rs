@@ -483,13 +483,14 @@ impl ChunkStorage for RedbStorage {
     where
         Self: Sized,
     {
-        let expected = self.prepare_revision_from_files(
+        let expected = self.prepare_revision_from_entries(
             item.metadata.artifact_id.clone(),
             item.metadata.name.clone(),
             item.metadata.path.clone(),
             item.metadata.revision,
             item.metadata.description.clone(),
             files.clone(),
+            super::entry_kinds(&item),
             item.manifest.chunk_algorithm,
         )?;
         if !super::same_revision(&item, &expected) {

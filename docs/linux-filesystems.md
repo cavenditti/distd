@@ -13,14 +13,21 @@ expose the projected tree (a single-file `distd` artifact is named `content`).
 Mounts are read-only, nodev and nosuid and do not switch the persistent current
 generation.
 
-Cold reads use the bounded authenticated lazy reader. On open, completely
-resident files up to 16 MiB can be copied into sealed, verified memfds. The mount
-negotiates `FUSE_PASSTHROUGH` and `max_stack_depth=1`, registers each backing FD
-through the pinned fuser API, and returns its registered backing ID in OPEN.
-The same inode reuses its ID until its last handle closes, when the registration
-is released. At most 1024 handles and 64 MiB of backing snapshots are retained.
-Unsupported kernels or denied registration fall back to lazy reads. Integrity
-failures return EIO. A descriptor alone never implies kernel passthrough.
+Cold reads use the bounded authenticated lazy reader, and once the final missing
+chunk of a file becomes resident, `LazyFile` automatically promotes the file into
+the store's verified on-disk passthrough cache. On open, resident files of **any
+size** (removing the former 16 MiB `memfd` ceiling and 64 MiB RAM snapshot cap)
+open a verified `0400` on-disk backing FD from `<store_root>/blobs/` (for single
+external chunks) or `<store_root>/passthrough/` (for multi-chunk files). The
+mount negotiates `FUSE_PASSTHROUGH` and `max_stack_depth=1`, registers each
+backing FD through `fuser`, and caches up to 4,096 on-disk `BackingId`
+registrations across closes with zero anonymous RAM duplication so subsequent
+opens, reads, `mmap`s, and `execve`s bypass FUSE userspace completely. When the
+store root itself sits on a stacked container `OverlayFS` (`s_stack_depth >= 1`)
+where the kernel rejects on-disk FDs, `open` transparently falls back to a
+depth-0 sealed `memfd` (up to 64 MiB per file / 256 MiB total active budget).
+Unsupported kernels (< Linux 6.9) fall back to lazy reads. Integrity failures
+return `EIO`.
 
 `mount::mount_composefs` orchestrates a read-only EROFS metadata mount, a verified
 lazy FUSE CAS data mount, and an OverlayFS view using `lowerdir=image::data`.

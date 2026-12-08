@@ -2712,13 +2712,13 @@ mod tests {
 
     #[tokio::test]
     async fn filesystem_exact_versions_survive_same_path_publication_and_restart() {
-        use distd_core::chunk_storage::fs_storage::FsStorage;
+        use distd_store::server_storage::ServerStorage;
 
         let root = std::env::temp_dir().join(format!(
             "distd-server-revision-test-{}",
             uuid::Uuid::new_v4()
         ));
-        let storage = FsStorage::new(root.clone()).unwrap();
+        let storage = ServerStorage::open(&root).unwrap();
         let server = Server::new_ephemeral(storage);
         let algorithm = ChunkAlgorithm::default();
         let first_bytes = Bytes::from(vec![1u8; distd_core::chunks::CHUNK_SIZE * 2]);
@@ -2752,7 +2752,7 @@ mod tests {
         drop(server);
 
         let restarted =
-            Server::new_ephemeral_with_metadata(FsStorage::new(root).unwrap(), metadata);
+            Server::new_ephemeral_with_metadata(ServerStorage::open(&root).unwrap(), metadata);
         for (item, expected) in [(&first, &first_bytes), (&second, &second_bytes)] {
             let (_, exact) = restarted
                 .sync_manifest_response(ManifestRequest {
@@ -3225,7 +3225,7 @@ mod tests {
 
     #[tokio::test]
     async fn filesystem_directory_publication_restarts_with_exact_metadata_and_bytes() {
-        use distd_core::chunk_storage::fs_storage::FsStorage;
+        use distd_store::server_storage::ServerStorage;
 
         let base = std::env::temp_dir().join(format!(
             "distd-server-fs-publication-restart-{}",
@@ -3235,7 +3235,7 @@ mod tests {
         let state_root = base.join("state");
         std::fs::create_dir_all(&state_root).unwrap();
         let paths = crate::metadata_state::MetadataPaths::in_state_directory(&state_root);
-        let storage = FsStorage::new(storage_root.clone()).unwrap();
+        let storage = ServerStorage::open(&storage_root).unwrap();
         let (store, metadata) =
             crate::metadata_state::MetadataStateStore::open_with_validator(paths.clone(), |_| {
                 Ok(())
@@ -3259,7 +3259,7 @@ mod tests {
             .unwrap();
         drop(server);
 
-        let reopened_storage = FsStorage::new(storage_root).unwrap();
+        let reopened_storage = ServerStorage::open(&storage_root).unwrap();
         let (reopened_store, durable) =
             crate::metadata_state::MetadataStateStore::open_with_validator(paths, |metadata| {
                 metadata.verify_storage(&reopened_storage)

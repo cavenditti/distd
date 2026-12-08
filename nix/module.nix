@@ -26,9 +26,9 @@ in {
     publishTokenFile = tokenOption "Runtime file containing the HTTP publication token.";
     adminTokenFile = tokenOption "Runtime file containing the HTTP administration token.";
     storage = lib.mkOption {
-      type = lib.types.enum [ "fs" "redb" ];
-      default = "fs";
-      description = "Persistent storage backend. Keep this unchanged for an existing state directory.";
+      type = lib.types.enum [ "store" "fs" "redb" ];
+      default = "store";
+      description = "Persistent storage backend (\"fs\" is accepted as a legacy alias for \"store\").";
     };
     httpPort = lib.mkOption {
       type = lib.types.port;

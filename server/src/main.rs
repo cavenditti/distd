@@ -1,8 +1,8 @@
-use distd_core::chunk_storage::fs_storage::{FsStorage, FsStorageCacheConfig};
 use distd_core::chunk_storage::hashmap_storage::HashMapStorage;
 use distd_core::chunk_storage::ChunkStorage;
 use distd_core::feed::Feed;
 use distd_core::signature::PublisherPublicKey;
+use distd_store::server_storage::{ServerStorage, ServerStorageConfig};
 use std::{collections::HashSet, net::SocketAddr, time::Duration};
 
 use distd_server::metadata_state::{MetadataPaths, MetadataStateStore};
@@ -422,46 +422,40 @@ async fn main() {
     let metadata_paths = MetadataPaths::in_state_directory(&state_dir);
 
     // Select storage backend via DISTD_STORAGE env var.
-    // Supported values: "fs", "memory" (default when redb feature is off), "redb" (default).
+    // Supported values: "store" (or legacy alias "fs"), "redb" (default), "memory".
     let storage_kind = std::env::var("DISTD_STORAGE").unwrap_or_else(|_| {
         if cfg!(feature = "redb") {
             "redb".to_string()
         } else {
-            "fs".to_string()
+            "store".to_string()
         }
     });
     let publisher_policy = publisher.policy;
 
     match storage_kind.as_str() {
-        "fs" => {
+        "store" | "fs" => {
             let root = std::env::var("DISTD_STORAGE_ROOT")
                 .map(std::path::PathBuf::from)
-                .unwrap_or_else(|_| distd_core::utils::settings::cache_dir().join("server-fs"));
+                .unwrap_or_else(|_| distd_core::utils::settings::cache_dir().join("server-store"));
             let chunk_cache_mb = std::env::var("DISTD_STORAGE_CHUNK_CACHE_MB")
                 .ok()
                 .and_then(|value| value.parse::<usize>().ok())
-                .unwrap_or(FsStorageCacheConfig::default().max_chunk_bytes / (1024 * 1024));
-            let tree_cache_entries = std::env::var("DISTD_STORAGE_TREE_CACHE_ENTRIES")
-                .ok()
-                .and_then(|value| value.parse::<usize>().ok())
-                .unwrap_or(FsStorageCacheConfig::default().max_tree_entries);
+                .unwrap_or(ServerStorageConfig::default().max_chunk_cache_bytes / (1024 * 1024));
             tracing::info!(
-                "Using filesystem storage at {} with {} MiB chunk cache and {} tree cache entries",
+                "Using hybrid distd_store storage at {} with {} MiB hot chunk cache",
                 root.display(),
                 chunk_cache_mb,
-                tree_cache_entries,
             );
             let policy_for_load = publisher_policy.clone();
             let (storage, metadata_store, metadata) = tokio::task::spawn_blocking(move || {
-                let storage = FsStorage::with_cache_config(
+                let storage = ServerStorage::open_with_config(
                     root,
-                    FsStorageCacheConfig {
-                        max_chunk_bytes: chunk_cache_mb.saturating_mul(1024 * 1024),
-                        max_tree_entries: tree_cache_entries,
+                    ServerStorageConfig {
+                        max_chunk_cache_bytes: chunk_cache_mb.saturating_mul(1024 * 1024),
                     },
                 )
                 .unwrap_or_else(|error| {
-                    eprintln!("Cannot initialize filesystem storage: {error}");
+                    eprintln!("Cannot initialize server store: {error}");
                     std::process::exit(2);
                 });
                 let (metadata_store, metadata) =
@@ -535,7 +529,7 @@ async fn main() {
         }
         other => {
             eprintln!(
-                "Unknown DISTD_STORAGE value: {other}. Supported: \"fs\", \"redb\", \"memory\"."
+                "Unknown DISTD_STORAGE value: {other}. Supported: \"store\" (or \"fs\"), \"redb\", \"memory\"."
             );
             std::process::exit(1);
         }

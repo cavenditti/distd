@@ -3,10 +3,11 @@
 //! Protocol adapters (`distd` DSWP, `UXP-STORE` GET, or local test harnesses)
 //! implement [`ChunkFetcher`] to supply missing verified chunks on demand while
 //! sharing bounded concurrency, 64-stripe single-flight coalescing, persistent
-//! [`Generation`] caching, and Linux sealed-`memfd` snapshots.
+//! [`Generation`] caching, and verified on-disk `FUSE_PASSTHROUGH` backing files.
 
 use crate::{ChunkRef, Generation};
 use std::{
+    fs::File,
     future::Future,
     io,
     pin::Pin,
@@ -16,6 +17,12 @@ use std::{
     },
 };
 use tokio::sync::{Mutex, Semaphore};
+
+/// Maximum file size for the anonymous `memfd` fallback used only when the host
+/// store directory itself sits on a stacked filesystem (`OverlayFS`) that Linux
+/// rejects for `FUSE_DEV_IOC_BACKING_OPEN`. On depth-0 filesystems (`ext4`, `XFS`,
+/// `btrfs`, `tmpfs`), on-disk passthrough has **no file-size limit**.
+pub const MAX_MEMFD_FALLBACK_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Fetched chunk payload plus wire-traffic accounting bytes.
 pub struct FetchedChunk {
@@ -171,9 +178,16 @@ impl LazyFile {
         }
         let bytes = fetched.bytes;
         let generation = self.generation.clone();
+        let all_chunks = self.chunks.clone();
         let address = chunk.address;
         let bytes = tokio::task::spawn_blocking(move || {
             generation.cache(address, &bytes)?;
+            // Promote automatically once the final missing chunk becomes resident,
+            // so the very next `open()` enters zero-copy kernel `FUSE_PASSTHROUGH`
+            // regardless of file size.
+            if all_chunks.len() > 1 && generation.has_all(&all_chunks).unwrap_or(false) {
+                let _ = generation.passthrough_backing(&all_chunks);
+            }
             Ok::<_, io::Error>(bytes)
         })
         .await
@@ -187,16 +201,46 @@ impl LazyFile {
         Ok(bytes)
     }
 
-    /// Return a verified sealed Linux snapshot only when every chunk is resident.
-    /// Larger files retain bounded lazy reads. No network request occurs here.
+    /// Return a verified read-only on-disk backing [`File`] suitable for kernel
+    /// `FUSE_PASSTHROUGH` (`FUSE_DEV_IOC_BACKING_OPEN`) across files of **any size**
+    /// once all chunks are resident. Never performs network requests.
+    pub fn open_passthrough_backing(&self) -> io::Result<Option<File>> {
+        self.generation.passthrough_backing(&self.chunks)
+    }
+
+    /// Explicitly hydrate any remaining cold chunks of this file and return its
+    /// verified read-only on-disk passthrough [`File`].
+    pub async fn hydrate(&self) -> io::Result<File> {
+        for chunk in self.chunks.iter() {
+            if chunk.size > 0 {
+                let _ = self.chunk(chunk.clone()).await?;
+            }
+        }
+        let generation = self.generation.clone();
+        let chunks = self.chunks.clone();
+        tokio::task::spawn_blocking(move || {
+            generation
+                .passthrough_backing(&chunks)?
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "incomplete hydrated file"))
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+
+    /// Verified sealed Linux `memfd` fallback for stacked container filesystems
+    /// (`OverlayFS` roots with `s_stack_depth > 0`) where Linux rejects on-disk FDs.
+    /// No network request occurs here.
     #[cfg(target_os = "linux")]
-    pub fn resident_snapshot(&self) -> io::Result<Option<std::fs::File>> {
+    pub fn resident_snapshot(&self) -> io::Result<Option<File>> {
         use rustix::fs::{fcntl_add_seals, memfd_create, MemfdFlags, SealFlags};
         use std::io::{Seek, Write};
-        if self.size > 16 * 1024 * 1024 {
+        if self.size > MAX_MEMFD_FALLBACK_BYTES {
             return Ok(None);
         }
-        let mut file = std::fs::File::from(memfd_create(
+        if !self.generation.has_all(&self.chunks)? {
+            return Ok(None);
+        }
+        let mut file = File::from(memfd_create(
             "distd-lazy",
             MemfdFlags::ALLOW_SEALING | MemfdFlags::CLOEXEC,
         )?);

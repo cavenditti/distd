@@ -11,7 +11,9 @@ fuse = ["dep:fuser"]
 [dependencies]
 distd_core = { path = "../core" }
 uxp-store = { path = "../vendor/uxp-store" }
+bitcode.workspace = true
 blake3.workspace = true
+bytes.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 redb.workspace = true

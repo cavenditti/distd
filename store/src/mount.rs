@@ -2,8 +2,9 @@
 //! projections over verified [`LazyFile`] trees.
 //!
 //! Both `distd` (`Item` manifests) and `UXP-STORE` (`UxpDirNodeV1` directory trees)
-//! build a [`MountTree`] and share the exact same kernel `FUSE_PASSTHROUGH`, sealed
-//! `memfd` backing registration, and `OverlayFS(image::data)` mount orchestration.
+//! build a [`MountTree`] and share the exact same kernel `FUSE_PASSTHROUGH` over
+//! verified on-disk CAS blobs (with automatic sealed-`memfd` fallback inside nested
+//! `OverlayFS` containers) and `OverlayFS(image::data)` mount orchestration.
 
 use crate::{
     lazy::{ChunkFetcher, LazyFile, LazyLimits, LazyTraffic},
@@ -309,8 +310,13 @@ mod linux {
     };
 
     const TTL: Duration = Duration::from_secs(3600);
-    const MAX_HANDLES: usize = 1024;
-    const SNAPSHOT_BUDGET: u64 = 64 * 1024 * 1024;
+    const MAX_HANDLES: usize = 4096;
+    /// Maximum idle cached on-disk kernel `BackingId` registrations retained across `close()`.
+    /// On-disk backings consume zero anonymous RAM (only kernel VFS page cache).
+    const MAX_CACHED_DISK_BACKINGS: usize = 4096;
+    /// Anonymous RAM budget used ONLY when the store root itself sits on a stacked
+    /// container `OverlayFS` and falls back to sealed `memfd` registration.
+    const MEMFD_FALLBACK_BUDGET: u64 = 256 * 1024 * 1024;
 
     #[derive(Default)]
     pub struct Statistics {
@@ -362,10 +368,17 @@ mod linux {
         }
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum BackingKind {
+        Disk,
+        Memfd,
+    }
+
     struct Backing {
         id: Arc<BackingId>,
         size: u64,
         opens: usize,
+        kind: BackingKind,
     }
 
     #[derive(Default)]
@@ -373,7 +386,25 @@ mod linux {
         next: u64,
         open: BTreeMap<u64, (u64, bool)>,
         backing: BTreeMap<u64, Backing>,
-        bytes: u64,
+        disk_backings: usize,
+        memfd_bytes: u64,
+    }
+
+    impl Handles {
+        fn evict_one_idle_disk_backing(&mut self) {
+            if self.disk_backings < MAX_CACHED_DISK_BACKINGS {
+                return;
+            }
+            if let Some(idle_ino) = self
+                .backing
+                .iter()
+                .find(|(_, b)| b.opens == 0 && b.kind == BackingKind::Disk)
+                .map(|(&ino, _)| ino)
+            {
+                self.backing.remove(&idle_ino);
+                self.disk_backings -= 1;
+            }
+        }
     }
 
     struct TreeFs {
@@ -572,34 +603,72 @@ mod linux {
             }
             state.next += 1;
             let handle = state.next;
-            if self.passthrough
-                && !state.backing.contains_key(&ino.0)
-                && state.bytes + file.len() <= SNAPSHOT_BUDGET
-            {
-                match file.resident_snapshot() {
-                    Ok(Some(snapshot)) => {
-                        if let Ok(id) = reply.open_backing(snapshot) {
-                            state.bytes += file.len();
+
+            if self.passthrough && !state.backing.contains_key(&ino.0) {
+                // 1. Primary high-performance path: verified on-disk CAS backing file
+                //    (zero RAM copy, no 16 MiB file-size cap, persistent across closes).
+                let disk_registered = match file.open_passthrough_backing() {
+                    Ok(Some(disk_file)) => match reply.open_backing(disk_file) {
+                        Ok(id) => {
+                            state.evict_one_idle_disk_backing();
+                            state.disk_backings += 1;
                             state.backing.insert(
                                 ino.0,
                                 Backing {
                                     id: Arc::new(id),
                                     size: file.len(),
                                     opens: 0,
+                                    kind: BackingKind::Disk,
                                 },
                             );
                             self.stats
                                 .registered
                                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            true
                         }
-                    }
-                    Ok(None) => {}
+                        // Host store root sits on a stacked filesystem (e.g. container OverlayFS
+                        // with s_stack_depth >= 1); fall back to depth-0 sealed memfd below.
+                        Err(_) => false,
+                    },
+                    Ok(None) => false,
                     Err(_) => {
                         reply.error(Errno::EIO);
                         return;
                     }
+                };
+
+                // 2. Fallback for nested container OverlayFS roots: depth-0 sealed memfd.
+                if !disk_registered
+                    && !state.backing.contains_key(&ino.0)
+                    && state.memfd_bytes + file.len() <= MEMFD_FALLBACK_BUDGET
+                {
+                    match file.resident_snapshot() {
+                        Ok(Some(snapshot)) => {
+                            if let Ok(id) = reply.open_backing(snapshot) {
+                                state.memfd_bytes += file.len();
+                                state.backing.insert(
+                                    ino.0,
+                                    Backing {
+                                        id: Arc::new(id),
+                                        size: file.len(),
+                                        opens: 0,
+                                        kind: BackingKind::Memfd,
+                                    },
+                                );
+                                self.stats
+                                    .registered
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(_) => {
+                            reply.error(Errno::EIO);
+                            return;
+                        }
+                    }
                 }
             }
+
             let id = state.backing.get_mut(&ino.0).map(|b| {
                 b.opens += 1;
                 b.id.clone()
@@ -657,10 +726,16 @@ mod linux {
         ) {
             let mut state = self.handles.lock().unwrap();
             if let Some((ino, true)) = state.open.remove(&handle.0) {
-                let backing = state.backing.get_mut(&ino).unwrap();
-                backing.opens -= 1;
-                if backing.opens == 0 {
-                    state.bytes -= state.backing.remove(&ino).unwrap().size;
+                let reclaim_memfd = if let Some(backing) = state.backing.get_mut(&ino) {
+                    backing.opens -= 1;
+                    backing.opens == 0 && backing.kind == BackingKind::Memfd
+                } else {
+                    false
+                };
+                if reclaim_memfd {
+                    if let Some(removed) = state.backing.remove(&ino) {
+                        state.memfd_bytes -= removed.size;
+                    }
                 }
             }
             reply.ok();
@@ -806,7 +881,8 @@ mod linux {
         }
     }
 
-    /// Mount `tree` via `OverlayFS(EROFS :: FUSE_PASSTHROUGH)` with a hidden data-only CAS layer.
+    /// Requires Linux EROFS, OverlayFS data-only layers, FUSE and mount privileges.
+    /// No shell interpolation is used. Existing mountpoints must be empty directories.
     pub fn mount_composefs(
         tree: MountTree,
         mountpoint: impl AsRef<Path>,

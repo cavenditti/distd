@@ -1,10 +1,9 @@
 //! Deterministic `composefs` (EROFS v1 + OverlayFS metacopy/redirect) metadata image generator.
 //!
-//! Projects a verified [`Item`] revision manifest into a compact, read-only EROFS v1 image where
-//! every regular file inode either:
+//! Projects a verified [`Item`] revision manifest or [`ComposefsEntry`] tree into a compact,
+//! read-only EROFS v1 image where every regular file inode either:
 //! - carries `trusted.overlay.redirect = "/<2-hex-prefix>/<file_blob_hash>"` and
-//!   `trusted.overlay.metacopy` extended attributes pointing into `FsStorage`'s native CAS blob
-//!   store (`.distd-activation-v1/blobs`), or
+//!   `trusted.overlay.metacopy` extended attributes pointing into a sharded CAS blob layer, or
 //! - stores its payload inline (`EROFS_INODE_FLAT_INLINE`) when small inline file bytes are
 //!   provided.
 //!
@@ -15,7 +14,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use crate::chunk_storage::fs_storage::FsStorage;
 use crate::chunk_storage::{cas_blob_relative_path, file_blob_hash, validate_revision_metadata};
 use crate::chunks::ChunkInfo;
 use crate::error::{Error, InvalidParameter};
@@ -93,7 +91,7 @@ pub struct ComposefsFileProjection {
     pub relative_path: String,
     /// Logical file size in bytes.
     pub size: u64,
-    /// Content-addressed whole-file blob hash in `FsStorage`.
+    /// Content-addressed whole-file blob hash in the CAS data layer.
     pub blob_hash: Hash,
     /// OverlayFS redirect path (`/<2-hex-prefix>/<blob_hash>`) when backed by the CAS blob store,
     /// or `None` when inlined directly in the EROFS image.
@@ -1156,7 +1154,7 @@ fn read_erofs_file_inode(
             hash: crate::hash::hash(&inline_bytes),
             size,
         };
-        let blob_hash = FsStorage::file_blob_hash(&[chunk])?;
+        let blob_hash = file_blob_hash(&[chunk])?;
         (blob_hash, Some(inline_bytes))
     } else {
         let redirect = redirect_path.as_deref().ok_or_else(|| {
@@ -1228,38 +1226,31 @@ fn read_erofs_symlink_inode(
     })
 }
 
-impl FsStorage {
-    /// Generate a deterministic `composefs` EROFS v1 metadata image for `item` and write it to
-    /// `destination`.
-    ///
-    /// Every regular file in the generated image references its content-addressed backing file in
-    /// [`FsStorage::cas_blobs_root`] via `trusted.overlay.redirect = "/<prefix>/<blob_hash>"` (or
-    /// is inlined directly when configured in `options`).
-    pub fn write_composefs_image(
-        &self,
-        item: &Item,
-        destination: &Path,
-        options: &ComposefsOptions,
-    ) -> Result<ComposefsImageInfo, Error> {
-        let (bytes, info) = build_composefs_erofs(item, options)?;
-        if let Some(parent) = destination.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
+/// Generate a deterministic `composefs` EROFS v1 metadata image for `item` and write it to
+/// `destination`.
+pub fn write_composefs_erofs(
+    item: &Item,
+    destination: &Path,
+    options: &ComposefsOptions,
+) -> Result<ComposefsImageInfo, Error> {
+    let (bytes, info) = build_composefs_erofs(item, options)?;
+    if let Some(parent) = destination.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(destination, &bytes)?;
-        Ok(info)
     }
+    std::fs::write(destination, &bytes)?;
+    Ok(info)
+}
 
-    /// Return the lowerdir mount specification (`<erofs_mount>::<cas_blobs_root>`) for mounting
-    /// a `composefs` OverlayFS view backed by this storage's CAS blob store.
-    #[must_use]
-    pub fn composefs_overlay_lowerdir(&self, erofs_mount_point: &Path) -> PathBuf {
-        let mut combined = erofs_mount_point.as_os_str().to_os_string();
-        combined.push("::");
-        combined.push(self.cas_blobs_root().as_os_str());
-        PathBuf::from(combined)
-    }
+/// Return the lowerdir mount specification (`<erofs_mount>::<cas_blobs_root>`) for mounting
+/// a `composefs` OverlayFS view backed by a sharded CAS data layer.
+#[must_use]
+pub fn composefs_overlay_lowerdir(erofs_mount_point: &Path, cas_blobs_root: &Path) -> PathBuf {
+    let mut combined = erofs_mount_point.as_os_str().to_os_string();
+    combined.push("::");
+    combined.push(cas_blobs_root.as_os_str());
+    PathBuf::from(combined)
 }
 
 #[cfg(test)]
@@ -1274,10 +1265,10 @@ mod tests {
 
     #[test]
     fn overlay_lowerdir_hides_cas_shards_in_data_only_layer() {
-        let storage = FsStorage::new(temp_path()).unwrap();
-        let expected = format!("/image::{}", storage.cas_blobs_root().display());
+        let cas_root = temp_path().join("blobs");
+        let expected = format!("/image::{}", cas_root.display());
         assert_eq!(
-            storage.composefs_overlay_lowerdir(Path::new("/image")),
+            composefs_overlay_lowerdir(Path::new("/image"), &cas_root),
             PathBuf::from(expected)
         );
     }
@@ -1391,10 +1382,10 @@ mod tests {
         assert_eq!(inspected.files.len(), 3);
 
         // 1. include/demo.h -> redirected to CAS blob
-        let expected_hdr_hash = FsStorage::file_blob_hash(&hdr_chunks).unwrap();
+        let expected_hdr_hash = file_blob_hash(&hdr_chunks).unwrap();
         let expected_hdr_redirect = format!(
             "/{}",
-            FsStorage::cas_blob_relative_path(&expected_hdr_hash)
+            cas_blob_relative_path(&expected_hdr_hash)
                 .to_string_lossy()
                 .replace('\\', "/")
         );
@@ -1408,10 +1399,10 @@ mod tests {
         assert!(inspected.files[0].inline_data.is_none());
 
         // 2. lib/libdemo.so -> redirected to CAS blob
-        let expected_lib_hash = FsStorage::file_blob_hash(&lib_chunks).unwrap();
+        let expected_lib_hash = file_blob_hash(&lib_chunks).unwrap();
         let expected_lib_redirect = format!(
             "/{}",
-            FsStorage::cas_blob_relative_path(&expected_lib_hash)
+            cas_blob_relative_path(&expected_lib_hash)
                 .to_string_lossy()
                 .replace('\\', "/")
         );
@@ -1424,7 +1415,7 @@ mod tests {
         );
 
         // 3. lib/pkgconfig/demo.pc -> inlined directly into EROFS image
-        let expected_pc_hash = FsStorage::file_blob_hash(&pc_chunks).unwrap();
+        let expected_pc_hash = file_blob_hash(&pc_chunks).unwrap();
         assert_eq!(inspected.files[2].relative_path, "lib/pkgconfig/demo.pc");
         assert_eq!(inspected.files[2].size, pkg_config.len() as u64);
         assert_eq!(inspected.files[2].blob_hash, expected_pc_hash);
@@ -1434,13 +1425,10 @@ mod tests {
             Some(pkg_config.as_slice())
         );
 
-        // Verify FsStorage::write_composefs_image writes a valid inspectable image on disk
+        // Verify write_composefs_erofs writes a valid inspectable image on disk
         let root = temp_path();
-        let storage = FsStorage::new(root.clone()).unwrap();
         let erofs_path = root.join("demo-pkg.erofs");
-        let written_info = storage
-            .write_composefs_image(&item, &erofs_path, &options)
-            .unwrap();
+        let written_info = write_composefs_erofs(&item, &erofs_path, &options).unwrap();
         assert_eq!(written_info, info1);
         let disk_bytes = std::fs::read(&erofs_path).unwrap();
         assert_eq!(inspect_composefs_erofs(&disk_bytes).unwrap(), info1);

@@ -37,6 +37,7 @@ uuid = { workspace = true }
 percent-encoding = { workspace = true }
 
 distd_core = { path = "../core" }
+distd_store = { path = "../store" }
 
 [dev-dependencies]
 tower = { version = "0.4.13", features = ["util"] }

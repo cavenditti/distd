@@ -531,6 +531,7 @@ dependencies = [
  "comfy-table",
  "csv",
  "distd_core",
+ "distd_store",
  "flate2",
  "libc",
  "rand 0.8.5",
@@ -565,7 +566,6 @@ dependencies = [
  "quinn",
  "ring",
  "rustc-hash",
- "rustix 1.1.4",
  "rustls",
  "serde",
  "serde_json",
@@ -597,7 +597,6 @@ dependencies = [
  "redb",
  "ring",
  "rustc-hash",
- "rustix 1.1.4",
  "serde",
  "test-log",
  "thiserror 1.0.63",
@@ -619,6 +618,7 @@ dependencies = [
  "clap",
  "config",
  "distd_core",
+ "distd_store",
  "percent-encoding",
  "prost",
  "quinn",
@@ -641,7 +641,9 @@ dependencies = [
 name = "distd_store"
 version = "0.2.0"
 dependencies = [
+ "bitcode",
  "blake3",
+ "bytes",
  "distd_core",
  "fuser",
  "redb",

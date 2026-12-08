@@ -2,9 +2,11 @@
 //!
 //! Authentication belongs to adapters. A generation is a local reachability
 //! capability, never a substitute for a publisher signature or a UXP handle.
+pub mod client_store;
 pub mod identity;
 pub mod lazy;
 pub mod mount;
+pub mod server_storage;
 pub mod uxp;
 pub use identity::{Address, ChunkRef, Digest, FilePlan, Profile, Scheme};
 
@@ -13,8 +15,8 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
-    io::{self, Read, Write},
-    path::Path,
+    io::{self, Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
@@ -22,8 +24,17 @@ const DATA: TableDefinition<&str, &[u8]> = TableDefinition::new("cas-v1");
 const ALIASES: TableDefinition<&str, &str> = TableDefinition::new("addresses-v1");
 const RECORDS: TableDefinition<&str, &[u8]> = TableDefinition::new("generations-v1");
 const CURRENT: TableDefinition<&str, &str> = TableDefinition::new("current-v1");
+const PASSTHROUGH: TableDefinition<&[u8; 32], &[u8]> = TableDefinition::new("passthrough-v1");
+
 const MAX_OBJECT: usize = 5 * 1024 * 1024;
 const MAX_RECORD: usize = 64 * 1024 * 1024;
+/// Objects at or above 64 KiB live in immutable sharded files under `<root>/blobs/<2-hex>/<hex>`,
+/// keeping `store-v1.redb` B-tree pages compact while avoiding tiny-file metadata overhead.
+const INLINE_THRESHOLD: usize = 64 * 1024;
+/// Flush streaming `Stage::ingest` writes in bounded 16 MiB batches (1 `redb` transaction per batch).
+const INGEST_BATCH_BYTES: usize = 16 * 1024 * 1024;
+const EMPTY_BLAKE3_KEY: &str =
+    "blake3-v1/af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262";
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
@@ -58,7 +69,15 @@ struct Record {
     metadata: Vec<u8>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+struct PassthroughRecord {
+    flat: Digest,
+    size: u64,
+    chunks: Vec<Address>,
+}
+
 struct Inner {
+    root: PathBuf,
     db: Database,
     // Serialize GC with pin acquisition and all writes. Read transactions remain concurrent.
     pins: Mutex<BTreeMap<String, usize>>,
@@ -83,6 +102,143 @@ struct GenerationInner {
     record: Record,
 }
 
+pub(crate) fn hex_digest(digest: &Digest) -> String {
+    blake3::Hash::from(*digest).to_hex().to_string()
+}
+
+pub(crate) fn sharded_path(base: &Path, hex: &str) -> PathBuf {
+    base.join(&hex[..2]).join(hex)
+}
+
+pub(crate) fn set_readonly_permissions(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o400))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+pub(crate) fn remove_readonly_file(path: &Path) {
+    #[cfg(not(unix))]
+    if let Ok(meta) = std::fs::metadata(path) {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            let _ = std::fs::set_permissions(path, perms);
+        }
+    }
+    let _ = std::fs::remove_file(path);
+}
+
+pub(crate) fn write_immutable_atomic<F>(
+    staging_dir: &Path,
+    final_path: &Path,
+    write_fn: F,
+) -> io::Result<()>
+where
+    F: FnOnce(&mut File) -> io::Result<()>,
+{
+    std::fs::create_dir_all(staging_dir)?;
+    if let Some(parent) = final_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let temp = staging_dir.join(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let result = (|| -> io::Result<()> {
+        let mut out = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temp)?;
+        write_fn(&mut out)?;
+        out.sync_all()?;
+        drop(out);
+        set_readonly_permissions(&temp)?;
+        #[cfg(not(unix))]
+        if final_path.exists() {
+            remove_readonly_file(final_path);
+        }
+        std::fs::rename(&temp, final_path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        remove_readonly_file(&temp);
+    }
+    result
+}
+
+fn verify_file_blake3(file: &mut File, expected_size: u64, expected: &Digest) -> io::Result<()> {
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() != expected_size {
+        return Err(invalid("on-disk blob length mismatch"));
+    }
+    file.seek(SeekFrom::Start(0))?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut read_total = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        read_total += n as u64;
+    }
+    if read_total != expected_size || hasher.finalize().as_bytes() != expected {
+        return Err(invalid("on-disk blob failed BLAKE3 verification"));
+    }
+    file.seek(SeekFrom::Start(0))?;
+    Ok(())
+}
+
+fn passthrough_plan_id(chunks: &[ChunkRef]) -> Digest {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"distd-store-passthrough-v1\0");
+    hasher.update(&(chunks.len() as u64).to_le_bytes());
+    for chunk in chunks {
+        let scheme_tag: u8 = match chunk.address.scheme {
+            Scheme::Blake3V1 => 1,
+            Scheme::UxpFileNodeV1 => 2,
+            Scheme::UxpDirNodeV1 => 3,
+            Scheme::DistdTreeV1 => 4,
+        };
+        hasher.update(&[scheme_tag]);
+        hasher.update(&chunk.address.digest);
+        hasher.update(&chunk.size.to_le_bytes());
+    }
+    *hasher.finalize().as_bytes()
+}
+
+fn sweep_unreferenced_shards(base: &Path, keep_hex: &BTreeSet<String>) {
+    let Ok(shards) = std::fs::read_dir(base) else {
+        return;
+    };
+    for shard in shards.flatten() {
+        let shard_path = shard.path();
+        if !shard_path.is_dir() {
+            continue;
+        }
+        let mut empty = true;
+        if let Ok(files) = std::fs::read_dir(&shard_path) {
+            for entry in files.flatten() {
+                let name = entry.file_name();
+                let keep = name.to_str().is_some_and(|hex| keep_hex.contains(hex));
+                if keep {
+                    empty = false;
+                } else {
+                    remove_readonly_file(&entry.path());
+                }
+            }
+        }
+        if empty {
+            let _ = std::fs::remove_dir(&shard_path);
+        }
+    }
+}
+
 impl Store {
     pub fn open(root: &Path) -> io::Result<Self> {
         std::fs::create_dir_all(root)?;
@@ -93,6 +249,11 @@ impl Store {
             .truncate(false)
             .open(root.join("owner.lock"))?;
         lease.try_lock().map_err(io::Error::other)?;
+        // Clean up any leftover atomic temp files from an interrupted write.
+        let staging = root.join("staging");
+        if staging.exists() {
+            let _ = std::fs::remove_dir_all(&staging);
+        }
         let db = Database::builder()
             .set_cache_size(32 * 1024 * 1024)
             .create(root.join("store-v1.redb"))
@@ -103,13 +264,48 @@ impl Store {
             tx.open_table(ALIASES).map_err(io::Error::other)?;
             tx.open_table(RECORDS).map_err(io::Error::other)?;
             tx.open_table(CURRENT).map_err(io::Error::other)?;
+            tx.open_table(PASSTHROUGH).map_err(io::Error::other)?;
         }
         tx.commit().map_err(io::Error::other)?;
         Ok(Self(Arc::new(Inner {
+            root: root.to_path_buf(),
             db,
             pins: Mutex::new(BTreeMap::new()),
             _lease: lease,
         })))
+    }
+
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        &self.0.root
+    }
+
+    pub(crate) fn downgrade(&self) -> std::sync::Weak<Inner> {
+        Arc::downgrade(&self.0)
+    }
+
+    pub(crate) fn from_upgraded(inner: Arc<Inner>) -> Self {
+        Self(inner)
+    }
+
+    fn blobs_dir(&self) -> PathBuf {
+        self.0.root.join("blobs")
+    }
+
+    fn passthrough_dir(&self) -> PathBuf {
+        self.0.root.join("passthrough")
+    }
+
+    fn staging_dir(&self) -> PathBuf {
+        self.0.root.join("staging")
+    }
+
+    fn blob_path(&self, payload_key: &str) -> Option<PathBuf> {
+        let hex = payload_key.strip_prefix("blake3-v1/")?;
+        if hex.len() != 64 {
+            return None;
+        }
+        Some(sharded_path(&self.blobs_dir(), hex))
     }
 
     pub fn stage(&self) -> io::Result<Stage> {
@@ -222,11 +418,14 @@ impl Store {
         tx.commit().map_err(io::Error::other)
     }
 
-    /// Transactional mark/sweep across all consumers, uploads and active readers.
+    /// Transactional mark/sweep across all consumers, uploads, active readers,
+    /// and on-disk chunk/passthrough backing files.
     pub fn collect(&self) -> io::Result<usize> {
         let pins = self.0.pins.lock().unwrap();
         let tx = self.0.db.begin_write().map_err(io::Error::other)?;
         let removed;
+        let live_blob_hex: BTreeSet<String>;
+        let live_passthrough_hex: BTreeSet<String>;
         {
             let mut roots = BTreeSet::new();
             let current = tx.open_table(CURRENT).map_err(io::Error::other)?;
@@ -289,21 +488,48 @@ impl Store {
                 }
             }
             removed = dead.len();
-            for key in dead {
+            for key in &dead {
                 data.remove(key.as_str()).map_err(io::Error::other)?;
             }
+            live_blob_hex = live_payloads
+                .iter()
+                .filter_map(|k| k.strip_prefix("blake3-v1/").map(str::to_owned))
+                .collect();
+
+            let mut passthrough = tx.open_table(PASSTHROUGH).map_err(io::Error::other)?;
+            let mut dead_passthrough = Vec::new();
+            let mut keep_pt = BTreeSet::new();
+            for row in passthrough.iter().map_err(io::Error::other)? {
+                let (plan_id, encoded) = row.map_err(io::Error::other)?;
+                let id = *plan_id.value();
+                let entry: PassthroughRecord = decode(encoded.value())?;
+                if entry.chunks.iter().all(|addr| {
+                    addr.digest == *blake3::hash(&[]).as_bytes() || live.contains(&addr.key())
+                }) {
+                    keep_pt.insert(hex_digest(&id));
+                } else {
+                    dead_passthrough.push(id);
+                }
+            }
+            for id in dead_passthrough {
+                passthrough.remove(&id).map_err(io::Error::other)?;
+            }
+            live_passthrough_hex = keep_pt;
         }
         tx.commit().map_err(io::Error::other)?;
+
+        sweep_unreferenced_shards(&self.blobs_dir(), &live_blob_hex);
+        sweep_unreferenced_shards(&self.passthrough_dir(), &live_passthrough_hex);
         Ok(removed)
     }
 
-    fn read(&self, address: Address) -> io::Result<Option<Vec<u8>>> {
+    fn resolve_external_blob_for(&self, address: Address) -> io::Result<Option<(PathBuf, Digest)>> {
         let tx = self.0.db.begin_read().map_err(io::Error::other)?;
         let table = tx.open_table(DATA).map_err(io::Error::other)?;
         let aliases = tx.open_table(ALIASES).map_err(io::Error::other)?;
         let key = address.key();
         let payload = if address.scheme == Scheme::Blake3V1 {
-            key.clone()
+            key
         } else {
             let Some(payload) = aliases.get(key.as_str()).map_err(io::Error::other)? else {
                 return Ok(None);
@@ -313,29 +539,147 @@ impl Store {
         let Some(value) = table.get(payload.as_str()).map_err(io::Error::other)? else {
             return Ok(None);
         };
-        if value.value().len() > MAX_OBJECT {
-            return Err(invalid("object exceeds size limit"));
+        if !value.value().is_empty() || payload == EMPTY_BLAKE3_KEY {
+            return Ok(None);
         }
-        address.verify(value.value())?;
-        Ok(Some(value.value().to_vec()))
+        let Some(hex) = payload.strip_prefix("blake3-v1/") else {
+            return Ok(None);
+        };
+        let flat = blake3::Hash::from_hex(hex).map_err(io::Error::other)?;
+        let path = sharded_path(&self.blobs_dir(), hex);
+        Ok(Some((path, *flat.as_bytes())))
     }
 
-    fn write(&self, address: Address, bytes: &[u8]) -> io::Result<()> {
-        // Caller holds the pin/write lock and has established scope reachability.
-        if bytes.len() > MAX_OBJECT {
-            return Err(invalid("object exceeds size limit"));
+    fn has(&self, address: Address) -> io::Result<bool> {
+        let tx = self.0.db.begin_read().map_err(io::Error::other)?;
+        let table = tx.open_table(DATA).map_err(io::Error::other)?;
+        let aliases = tx.open_table(ALIASES).map_err(io::Error::other)?;
+        let key = address.key();
+        let payload = if address.scheme == Scheme::Blake3V1 {
+            key
+        } else {
+            let Some(payload) = aliases.get(key.as_str()).map_err(io::Error::other)? else {
+                return Ok(false);
+            };
+            payload.value().to_owned()
+        };
+        let Some(value) = table.get(payload.as_str()).map_err(io::Error::other)? else {
+            return Ok(false);
+        };
+        if value.value().is_empty() && payload != EMPTY_BLAKE3_KEY {
+            let Some(path) = self.blob_path(&payload) else {
+                return Ok(false);
+            };
+            return Ok(path.is_file());
         }
-        address.verify(bytes)?;
+        Ok(true)
+    }
+
+    fn read(&self, address: Address) -> io::Result<Option<Vec<u8>>> {
+        let tx = self.0.db.begin_read().map_err(io::Error::other)?;
+        let table = tx.open_table(DATA).map_err(io::Error::other)?;
+        let aliases = tx.open_table(ALIASES).map_err(io::Error::other)?;
+        let key = address.key();
+        let payload = if address.scheme == Scheme::Blake3V1 {
+            key
+        } else {
+            let Some(payload) = aliases.get(key.as_str()).map_err(io::Error::other)? else {
+                return Ok(None);
+            };
+            payload.value().to_owned()
+        };
+        let Some(value) = table.get(payload.as_str()).map_err(io::Error::other)? else {
+            return Ok(None);
+        };
+        let inline = value.value();
+        let bytes = if inline.is_empty() && payload != EMPTY_BLAKE3_KEY {
+            drop(value);
+            drop(tx);
+            let path = self
+                .blob_path(&payload)
+                .ok_or_else(|| invalid("malformed external blob key"))?;
+            let meta = match std::fs::metadata(&path) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => return Err(err),
+            };
+            if meta.len() > MAX_OBJECT as u64 {
+                return Err(invalid("object exceeds size limit"));
+            }
+            std::fs::read(&path)?
+        } else {
+            if inline.len() > MAX_OBJECT {
+                return Err(invalid("object exceeds size limit"));
+            }
+            inline.to_vec()
+        };
+        address.verify(&bytes)?;
+        Ok(Some(bytes))
+    }
+
+    fn stage_external_blob(&self, payload_addr: Address, bytes: &[u8]) -> io::Result<()> {
+        let payload_key = payload_addr.key();
+        let path = self
+            .blob_path(&payload_key)
+            .ok_or_else(|| invalid("malformed external blob key"))?;
+        if let Ok(mut existing) = File::open(&path) {
+            if verify_file_blake3(&mut existing, bytes.len() as u64, &payload_addr.digest).is_ok() {
+                return Ok(());
+            }
+        }
+        write_immutable_atomic(&self.staging_dir(), &path, |file| file.write_all(bytes))
+    }
+
+    fn write_batch(&self, items: &[(Address, &[u8])], stage_id: Option<&str>) -> io::Result<()> {
+        // Caller holds `self.0.pins` lock and has verified reachability if caching.
+        let mut prepared = Vec::with_capacity(items.len());
+        for &(address, bytes) in items {
+            if bytes.len() > MAX_OBJECT {
+                return Err(invalid("object exceeds size limit"));
+            }
+            address.verify(bytes)?;
+            let payload_addr = Address::of(Scheme::Blake3V1, bytes);
+            if bytes.len() >= INLINE_THRESHOLD {
+                self.stage_external_blob(payload_addr, bytes)?;
+            }
+            prepared.push((address, payload_addr, bytes));
+        }
+
+        let mut updated_record = if let Some(id) = stage_id {
+            let mut record = self.record(id)?;
+            if !record.staging {
+                return Err(invalid("upload is already published"));
+            }
+            record.refs.extend(items.iter().map(|(addr, _)| *addr));
+            Some((id, encode(&record)?))
+        } else {
+            None
+        };
+
         let tx = self.0.db.begin_write().map_err(io::Error::other)?;
-        let payload = Address::of(Scheme::Blake3V1, bytes).key();
-        tx.open_table(DATA)
-            .map_err(io::Error::other)?
-            .insert(payload.as_str(), bytes)
-            .map_err(io::Error::other)?;
-        tx.open_table(ALIASES)
-            .map_err(io::Error::other)?
-            .insert(address.key().as_str(), payload.as_str())
-            .map_err(io::Error::other)?;
+        {
+            if let Some((id, bytes)) = updated_record.take() {
+                tx.open_table(RECORDS)
+                    .map_err(io::Error::other)?
+                    .insert(id, bytes.as_slice())
+                    .map_err(io::Error::other)?;
+            }
+            let mut data = tx.open_table(DATA).map_err(io::Error::other)?;
+            let mut aliases = tx.open_table(ALIASES).map_err(io::Error::other)?;
+            for (address, payload_addr, bytes) in prepared {
+                let payload_key = payload_addr.key();
+                let stored: &[u8] = if bytes.len() >= INLINE_THRESHOLD {
+                    &[]
+                } else {
+                    bytes
+                };
+                data.insert(payload_key.as_str(), stored)
+                    .map_err(io::Error::other)?;
+                aliases
+                    .insert(address.key().as_str(), payload_key.as_str())
+                    .map_err(io::Error::other)?;
+            }
+        }
         tx.commit().map_err(io::Error::other)
     }
 }
@@ -397,20 +741,68 @@ impl Stage {
 
     pub fn put(&self, scheme: Scheme, bytes: &[u8]) -> io::Result<Address> {
         let address = Address::of(scheme, bytes);
-        self.reference(address)?;
         let _lock = self.store.0.pins.lock().unwrap();
-        if !self.store.record(&self.id)?.staging {
-            return Err(invalid("upload is already published"));
-        }
-        self.store.write(address, bytes)?;
+        self.store
+            .write_batch(&[(address, bytes)], Some(&self.id))?;
         Ok(address)
     }
 
-    /// Streaming canonical chunking with at most a 1 MiB payload window.
+    /// Write multiple typed objects and record their references in a single `redb` transaction.
+    pub fn put_many<'a>(
+        &self,
+        items: impl IntoIterator<Item = (Scheme, &'a [u8])>,
+    ) -> io::Result<Vec<Address>> {
+        let mut batch = Vec::new();
+        let mut addresses = Vec::new();
+        for (scheme, bytes) in items {
+            let addr = Address::of(scheme, bytes);
+            addresses.push(addr);
+            batch.push((addr, bytes));
+        }
+        if batch.is_empty() {
+            return Ok(addresses);
+        }
+        let _lock = self.store.0.pins.lock().unwrap();
+        self.store.write_batch(&batch, Some(&self.id))?;
+        Ok(addresses)
+    }
+
+    /// Verify and store pre-addressed objects in a single `redb` transaction.
+    pub fn put_addressed<'a>(
+        &self,
+        items: impl IntoIterator<Item = (Address, &'a [u8])>,
+    ) -> io::Result<()> {
+        let batch: Vec<(Address, &'a [u8])> = items.into_iter().collect();
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let _lock = self.store.0.pins.lock().unwrap();
+        self.store.write_batch(&batch, Some(&self.id))
+    }
+
+    /// Streaming canonical chunking with bounded memory and batched `redb` commits.
     pub fn ingest(&self, profile: Profile, mut source: impl Read) -> io::Result<FilePlan> {
         let mut window = Vec::with_capacity(uxp_store::MAX_CHUNK as usize);
         let mut flat = blake3::Hasher::new();
         let mut chunks = Vec::new();
+        let mut pending: Vec<Vec<u8>> = Vec::new();
+        let mut pending_bytes = 0usize;
+
+        let flush_pending =
+            |pending: &mut Vec<Vec<u8>>, pending_bytes: &mut usize| -> io::Result<()> {
+                if pending.is_empty() {
+                    return Ok(());
+                }
+                self.put_many(
+                    pending
+                        .iter()
+                        .map(|chunk| (Scheme::Blake3V1, chunk.as_slice())),
+                )?;
+                pending.clear();
+                *pending_bytes = 0;
+                Ok(())
+            };
+
         loop {
             let capacity = uxp_store::MAX_CHUNK as usize - window.len();
             source
@@ -421,8 +813,14 @@ impl Stage {
                 break;
             }
             let len = uxp_store::chunker::cut(profile, &window);
-            flat.update(&window[..len]);
-            let address = self.put(Scheme::Blake3V1, &window[..len])?;
+            let slice = &window[..len];
+            flat.update(slice);
+            let address = Address::of(Scheme::Blake3V1, slice);
+            pending.push(slice.to_vec());
+            pending_bytes += len;
+            if pending_bytes >= INGEST_BATCH_BYTES {
+                flush_pending(&mut pending, &mut pending_bytes)?;
+            }
             chunks.push(ChunkRef {
                 address,
                 size: len as u64,
@@ -435,6 +833,8 @@ impl Stage {
             }
             window.drain(..len);
         }
+        flush_pending(&mut pending, &mut pending_bytes)?;
+
         let leaves: Vec<_> = chunks
             .iter()
             .map(|c| uxp_store::file::Child {
@@ -443,9 +843,11 @@ impl Stage {
             })
             .collect();
         let tree = uxp_store::file::build(profile, &leaves).map_err(io::Error::other)?;
-        for node in tree.nodes {
-            self.put(Scheme::UxpFileNodeV1, &node.bytes)?;
-        }
+        self.put_many(
+            tree.nodes
+                .iter()
+                .map(|node| (Scheme::UxpFileNodeV1, node.bytes.as_slice())),
+        )?;
         Ok(FilePlan {
             version: 1,
             profile: profile.code(),
@@ -505,11 +907,31 @@ impl Generation {
     pub fn id(&self) -> &str {
         &self.0.id
     }
+    pub fn store(&self) -> &Store {
+        &self.0.store
+    }
     pub fn metadata(&self) -> &[u8] {
         &self.0.record.metadata
     }
     pub fn references(&self) -> &BTreeSet<Address> {
         &self.0.record.refs
+    }
+    pub fn has(&self, address: Address) -> io::Result<bool> {
+        if !self.0.record.refs.contains(&address) {
+            return Err(missing());
+        }
+        self.0.store.has(address)
+    }
+    pub fn has_all(&self, chunks: &[ChunkRef]) -> io::Result<bool> {
+        for chunk in chunks {
+            if chunk.size == 0 {
+                continue;
+            }
+            if !self.has(chunk.address)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
     pub fn read(&self, address: Address) -> io::Result<Option<Vec<u8>>> {
         if !self.0.record.refs.contains(&address) {
@@ -518,11 +940,23 @@ impl Generation {
         self.0.store.read(address)
     }
     pub fn cache(&self, address: Address, bytes: &[u8]) -> io::Result<()> {
-        if !self.0.record.refs.contains(&address) {
-            return Err(missing());
+        self.cache_many([(address, bytes)])
+    }
+    pub fn cache_many<'a>(
+        &self,
+        items: impl IntoIterator<Item = (Address, &'a [u8])>,
+    ) -> io::Result<()> {
+        let batch: Vec<(Address, &'a [u8])> = items.into_iter().collect();
+        for &(address, _) in &batch {
+            if !self.0.record.refs.contains(&address) {
+                return Err(missing());
+            }
+        }
+        if batch.is_empty() {
+            return Ok(());
         }
         let _lock = self.0.store.0.pins.lock().unwrap();
-        self.0.store.write(address, bytes)
+        self.0.store.write_batch(&batch, None)
     }
     pub fn read_range(&self, plan: &FilePlan, offset: u64, length: usize) -> io::Result<Vec<u8>> {
         let size = plan.validate()?;
@@ -555,6 +989,122 @@ impl Generation {
             }
         }
         Ok(result)
+    }
+
+    /// Return a verified read-only on-disk backing [`File`] suitable for kernel
+    /// `FUSE_PASSTHROUGH` (`FUSE_DEV_IOC_BACKING_OPEN`) across files of any size.
+    ///
+    /// Returns `Ok(None)` when one or more non-empty chunks are not resident yet.
+    /// Never performs network I/O, and never hard-links shared CAS blobs into
+    /// mutable working trees.
+    pub fn passthrough_backing(&self, chunks: &[ChunkRef]) -> io::Result<Option<File>> {
+        let mut total_size = 0u64;
+        for chunk in chunks {
+            if chunk.size > 0 && !self.0.record.refs.contains(&chunk.address) {
+                return Err(missing());
+            }
+            total_size = total_size
+                .checked_add(chunk.size)
+                .ok_or_else(|| invalid("passthrough file size overflow"))?;
+        }
+
+        // Fast path for single-chunk files >= INLINE_THRESHOLD: reuse the verified
+        // immutable chunk file directly from `<root>/blobs/<2-hex>/<payload_hex>`!
+        if chunks.len() == 1 && chunks[0].size >= INLINE_THRESHOLD as u64 {
+            let chunk = &chunks[0];
+            if !self.has(chunk.address)? {
+                return Ok(None);
+            }
+            if let Some((blob_path, flat_digest)) =
+                self.0.store.resolve_external_blob_for(chunk.address)?
+            {
+                if blob_path.exists() {
+                    let mut file = File::open(&blob_path)?;
+                    verify_file_blake3(&mut file, chunk.size, &flat_digest)?;
+                    return Ok(Some(file));
+                }
+            }
+        }
+
+        let plan_id = passthrough_plan_id(chunks);
+        let plan_hex = hex_digest(&plan_id);
+        let pt_path = sharded_path(&self.0.store.passthrough_dir(), &plan_hex);
+
+        // Check if an indexed passthrough file already exists and passes BLAKE3 verification.
+        {
+            let tx = self.0.store.0.db.begin_read().map_err(io::Error::other)?;
+            let table = tx.open_table(PASSTHROUGH).map_err(io::Error::other)?;
+            if let Some(encoded) = table.get(&plan_id).map_err(io::Error::other)? {
+                let record: PassthroughRecord = decode(encoded.value())?;
+                drop(encoded);
+                drop(tx);
+                if record.size != total_size {
+                    return Err(invalid("passthrough record size mismatch"));
+                }
+                if pt_path.exists() {
+                    let mut file = File::open(&pt_path)?;
+                    verify_file_blake3(&mut file, record.size, &record.flat)?;
+                    return Ok(Some(file));
+                }
+            }
+        }
+
+        // Fast existence scan before materializing: if any chunk is still cold, keep lazy mode.
+        if !self.has_all(chunks)? {
+            return Ok(None);
+        }
+
+        let _lock = self.0.store.0.pins.lock().unwrap();
+        // Re-check under the write lock in case a concurrent open materialized it first.
+        {
+            let tx = self.0.store.0.db.begin_read().map_err(io::Error::other)?;
+            let table = tx.open_table(PASSTHROUGH).map_err(io::Error::other)?;
+            if let Some(encoded) = table.get(&plan_id).map_err(io::Error::other)? {
+                let record: PassthroughRecord = decode(encoded.value())?;
+                drop(encoded);
+                drop(tx);
+                if pt_path.exists() {
+                    let mut file = File::open(&pt_path)?;
+                    verify_file_blake3(&mut file, record.size, &record.flat)?;
+                    return Ok(Some(file));
+                }
+            }
+        }
+
+        let mut flat_hasher = blake3::Hasher::new();
+        let mut chunk_addresses = Vec::with_capacity(chunks.len());
+        write_immutable_atomic(&self.0.store.staging_dir(), &pt_path, |out| {
+            for chunk in chunks {
+                chunk_addresses.push(chunk.address);
+                if chunk.size == 0 {
+                    continue;
+                }
+                let bytes = self.0.store.read(chunk.address)?.ok_or_else(missing)?;
+                if bytes.len() as u64 != chunk.size {
+                    return Err(invalid("resident chunk size mismatch"));
+                }
+                flat_hasher.update(&bytes);
+                out.write_all(&bytes)?;
+            }
+            Ok(())
+        })?;
+        let flat = *flat_hasher.finalize().as_bytes();
+        let pt_record = PassthroughRecord {
+            flat,
+            size: total_size,
+            chunks: chunk_addresses,
+        };
+        let encoded = encode(&pt_record)?;
+        let tx = self.0.store.0.db.begin_write().map_err(io::Error::other)?;
+        tx.open_table(PASSTHROUGH)
+            .map_err(io::Error::other)?
+            .insert(&plan_id, encoded.as_slice())
+            .map_err(io::Error::other)?;
+        tx.commit().map_err(io::Error::other)?;
+
+        let mut file = File::open(&pt_path)?;
+        verify_file_blake3(&mut file, total_size, &flat)?;
+        Ok(Some(file))
     }
 
     /// Create a private copy, verify its flat digest, then return a read-only FD.

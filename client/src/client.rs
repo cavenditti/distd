@@ -16,14 +16,10 @@ use crate::{
     settings::Settings,
 };
 
-use distd_core::{
-    chunk_storage::{
-        fs_storage::{FsStorage, LazyRevision},
-        ChunkStorage,
-    },
-    hash::Hash,
-    item::Item,
-    metadata::Item as ItemMetadata,
+use distd_core::{hash::Hash, item::Item, metadata::Item as ItemMetadata};
+use distd_store::{
+    client_store::{ClientStore, LazyActivation},
+    Generation,
 };
 
 #[cfg(test)]
@@ -33,23 +29,17 @@ use distd_core::{chunk_storage::ReceivedChunk, chunks::ChunkInfo, item::Manifest
 pub struct RegisterError;
 
 #[derive(Debug, Clone)]
-pub struct Client<T>
-where
-    T: ChunkStorage,
-{
+pub struct Client {
     name: String,
     pub server: Server,
-    pub storage: Arc<T>,
+    pub storage: ClientStore,
     pub settings: Arc<Settings>,
     pub state: Arc<ClientState>,
 }
 
-impl<T> Client<T>
-where
-    T: ChunkStorage,
-{
+impl Client {
     pub async fn new(
-        storage: T,
+        storage: ClientStore,
         settings: Settings,
         mut state: ClientState,
     ) -> Result<Self, ClientError> {
@@ -133,7 +123,7 @@ where
         Ok(Self {
             name: String::from(&settings.client.name),
             server,
-            storage: Arc::new(storage),
+            storage,
             settings: Arc::new(settings),
             state: Arc::new(state),
         })
@@ -141,6 +131,326 @@ where
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    async fn local_diff_basis(
+        &self,
+        path: PathBuf,
+    ) -> Result<(Option<u32>, LocalChunkBasis), ClientError> {
+        let storage = self.storage.clone();
+        tokio::task::spawn_blocking(move || {
+            storage
+                .item_for_path(&path)
+                .map(|item| {
+                    (
+                        Some(item.metadata.revision),
+                        LocalChunkBasis::new(item.chunks.iter().map(|chunk| chunk.hash).collect()),
+                    )
+                })
+                .unwrap_or_default()
+        })
+        .await
+        .map_err(|_| ClientError::StorageWorker)
+    }
+
+    async fn sync_transfer(
+        &mut self,
+        requested_artifact_id: String,
+        target: ItemMetadata,
+        destination: PathBuf,
+        from: LocalChunkBasis,
+        materialize: bool,
+    ) -> Result<(Item, Generation), ClientError> {
+        let activation = LocalActivationMetadata::from(&target);
+        let t0 = Instant::now();
+        let prepared = self
+            .server
+            .prepare_sync_artifact_expected(requested_artifact_id, target, from)
+            .await?;
+        let manifest_chunk_count = prepared.chunks().len();
+        let local_basis_count = prepared.local_hashes().len();
+        let manifest = prepared.manifest().clone();
+        let chunk_infos = prepared.chunks().to_vec();
+        let local_hashes = prepared.local_hashes().to_vec();
+        let storage = self.storage.clone();
+        // One decoded batch may wait while one is written. Combined with the
+        // transport batch limit this keeps handoff memory bounded without
+        // forcing disk I/O onto the async network task.
+        let (sender, mut receiver) = mpsc::channel::<ReceivedChunkBatch>(1);
+        let ingest_worker = tokio::task::spawn_blocking(move || {
+            let mut ingest = storage.begin_sync_ingest(
+                activation.name,
+                destination,
+                activation.revision,
+                activation.description,
+                manifest,
+                chunk_infos,
+                local_hashes,
+            )?;
+            while let Some(batch) = receiver.blocking_recv() {
+                for (index, chunk) in batch.into_chunks() {
+                    ingest.push_chunk(index, &chunk)?;
+                }
+            }
+            let received_chunk_count = ingest.received_chunks();
+            let payload_bytes = ingest.received_bytes();
+            let activation_started = Instant::now();
+            let (item, generation) = ingest.finish_with_mode(materialize)?;
+            Ok::<_, distd_core::error::Error>((
+                item,
+                generation,
+                received_chunk_count,
+                payload_bytes,
+                activation_started.elapsed(),
+            ))
+        });
+
+        let transfer_result = prepared.transfer_into(sender).await;
+        let network_elapsed = t0.elapsed();
+        let storage_result = ingest_worker
+            .await
+            .map_err(|_| ClientError::StorageWorker)?;
+        let wire_bytes = match transfer_result {
+            Ok(wire_bytes) => wire_bytes,
+            Err(error) => {
+                if matches!(error, crate::error::ServerRequest::StorageIngestClosed) {
+                    if let Err(storage_error) = storage_result {
+                        return Err(ClientError::Core(storage_error));
+                    }
+                }
+                return Err(ClientError::ServerRequest(error));
+            }
+        };
+        let (item, generation, received_chunk_count, payload_bytes, store_elapsed) =
+            storage_result.map_err(ClientError::Core)?;
+
+        tracing::info!(
+            "distd_sync_local_basis_chunks={} distd_sync_manifest_chunks={} distd_sync_wire_bytes={wire_bytes} distd_sync_payload_bytes={payload_bytes} distd_sync_received_chunks={} distd_network_ms={} distd_store_ms={}",
+            local_basis_count,
+            manifest_chunk_count,
+            received_chunk_count,
+            network_elapsed.as_millis(),
+            store_elapsed.as_millis(),
+        );
+
+        Ok((item, generation))
+    }
+
+    pub async fn get(&mut self, target: &Path, path: &Path) -> Result<Item, ClientError> {
+        tracing::debug!("sync: {target:?} {path:?}");
+        let target_str = target.to_string_lossy().to_string();
+        let item_metadata = self
+            .server
+            .metadata_item(&target_str)
+            .await
+            .ok_or(ClientError::FileNotFound(target_str.clone()))?;
+
+        self.get_expected(target_str, item_metadata, path).await
+    }
+
+    pub(crate) async fn get_expected(
+        &mut self,
+        target_str: String,
+        item_metadata: ItemMetadata,
+        path: &Path,
+    ) -> Result<Item, ClientError> {
+        self.get_expected_generation(target_str, item_metadata, path, true)
+            .await
+            .map(|(item, _)| item)
+    }
+
+    /// The expected catalog snapshot fixes the requested version before any
+    /// payload transfer. Used by authenticated embedded sessions (`materialize = false`)
+    /// as well as working-tree CLI syncs (`materialize = true`).
+    pub(crate) async fn get_expected_generation(
+        &mut self,
+        target_str: String,
+        item_metadata: ItemMetadata,
+        path: &Path,
+        materialize: bool,
+    ) -> Result<(Item, Generation), ClientError> {
+        let _resolved_path = self.storage.path(path).map_err(ClientError::Core)?;
+        let storage = self.storage.clone();
+        let lookup_path = path.to_path_buf();
+        let cached = tokio::task::spawn_blocking(move || storage.active_for_path(&lookup_path))
+            .await
+            .map_err(|_| ClientError::StorageWorker)?
+            .map_err(ClientError::Core)?;
+        if let Some((cached, generation)) = cached.filter(|(item, _)| {
+            item.metadata.artifact_id == item_metadata.artifact_id
+                && item.metadata.revision == item_metadata.revision
+        }) {
+            // Reuse is still a fresh authenticated operation: publisher policy
+            // and durable rollback checks must precede trusting local metadata.
+            let (manifest, chunks) = self
+                .server
+                .verify_manifest_only(target_str, item_metadata.clone())
+                .await?;
+            if cached.manifest != manifest
+                || cached.chunks != chunks
+                || cached.metadata.root != item_metadata.root
+            {
+                return Err(ClientError::CachedRevisionMismatch);
+            }
+            let storage = self.storage.clone();
+            let destination = path.to_path_buf();
+            return tokio::task::spawn_blocking(move || {
+                storage.verify_generation_revision(&generation, &cached)?;
+                if materialize {
+                    storage.ensure_working_tree(&generation, &cached, &destination)?;
+                }
+                Ok((cached, generation))
+            })
+            .await
+            .map_err(|_| ClientError::StorageWorker)?;
+        }
+        let (_, from) = self.local_diff_basis(path.to_path_buf()).await?;
+
+        tracing::info!(
+            "Fetching item '{}' at '{}' (local chunks: {})",
+            item_metadata.name,
+            item_metadata.path.to_string_lossy(),
+            from.len()
+        );
+        let now = Instant::now();
+
+        let (item, generation) = self
+            .sync_transfer(
+                target_str,
+                item_metadata,
+                path.to_path_buf(),
+                from,
+                materialize,
+            )
+            .await?;
+
+        tracing::info!(
+            "Got {} v{}, {} bytes after {:.4}s",
+            item.metadata.name,
+            item.metadata.revision,
+            item.size(),
+            now.elapsed().as_secs_f32()
+        );
+
+        Ok((item, generation))
+    }
+
+    /// Activate `target` at `path` from its verified manifest alone, without fetching payload.
+    ///
+    /// Publisher and rollback verification run exactly as for [`Self::get`]. The revision is
+    /// recorded in [`distd_store::Store`] and projected into a `composefs` EROFS image.
+    pub async fn get_lazy(
+        &self,
+        target: &Path,
+        path: &Path,
+    ) -> Result<LazyActivation, ClientError> {
+        let target_str = target.to_string_lossy().to_string();
+        let item_metadata = self
+            .server
+            .metadata_item(&target_str)
+            .await
+            .ok_or(ClientError::FileNotFound(target_str.clone()))?;
+        let activation = LocalActivationMetadata::from(&item_metadata);
+        let now = Instant::now();
+
+        let (manifest, chunks) = self
+            .server
+            .verify_manifest_only(target_str, item_metadata)
+            .await?;
+        let storage = self.storage.clone();
+        let destination = path.to_path_buf();
+        let lazy = tokio::task::spawn_blocking(move || {
+            storage.activate_lazy_revision(
+                activation.name,
+                &destination,
+                activation.revision,
+                activation.description,
+                &manifest,
+                &chunks,
+            )
+        })
+        .await
+        .map_err(|_| ClientError::StorageWorker)?
+        .map_err(ClientError::Core)?;
+
+        tracing::info!(
+            "Lazily activated {} v{} ({} files, {} bytes) after {:.4}s; overlay lowerdir <erofs mount>:{}",
+            lazy.item.metadata.name,
+            lazy.item.metadata.revision,
+            lazy.image.files.len(),
+            lazy.item.size(),
+            now.elapsed().as_secs_f32(),
+            self.storage.cas_blobs_root().display(),
+        );
+
+        Ok(lazy)
+    }
+
+    async fn update(
+        &mut self,
+        requested_artifact_id: &str,
+        new_item_metadata: &ItemMetadata,
+        destination: &Path,
+    ) -> Result<Item, ClientError> {
+        tracing::info!(
+            "Updating item '{}' at '{}'",
+            new_item_metadata.name,
+            new_item_metadata.path.to_string_lossy()
+        );
+        let now = Instant::now();
+
+        let _local_path = self.storage.path(destination).map_err(ClientError::Core)?;
+        let (from_version, from) = self.local_diff_basis(destination.to_path_buf()).await?;
+
+        tracing::info!(
+            "Requesting revision {} from local revision {:?} with {} known chunks",
+            new_item_metadata.revision,
+            from_version,
+            from.len()
+        );
+
+        let (item, _) = self
+            .sync_transfer(
+                requested_artifact_id.to_owned(),
+                new_item_metadata.clone(),
+                destination.to_path_buf(),
+                from,
+                true,
+            )
+            .await?;
+
+        tracing::info!(
+            "Got {} v{}, {} bytes after {:.4}s",
+            item.metadata.name,
+            item.metadata.revision,
+            item.size(),
+            now.elapsed().as_secs_f32()
+        );
+
+        Ok(item)
+    }
+
+    /// Main client loop
+    pub async fn client_loop(mut self) -> Result<(), ClientError> {
+        tokio::spawn(self.server.clone().fetch_loop());
+
+        let mut latest: HashMap<String, Hash> = HashMap::default();
+
+        loop {
+            tokio::time::sleep(self.server.timeout).await;
+            for path in &self.settings.client.sync.clone() {
+                let artifact_id = path.to_string_lossy().to_string();
+                let item = self.server.metadata_item(&artifact_id).await;
+                if latest.get(&artifact_id) == item.as_ref().map(|item| &item.root.hash) {
+                    continue;
+                }
+
+                tracing::debug!("Syncing '{artifact_id}'");
+                let old_item = item.ok_or(ClientError::Storage)?;
+                let item = self.update(&artifact_id, &old_item, path).await?;
+                latest.insert(artifact_id, *item.root());
+            }
+        }
     }
 }
 
@@ -220,299 +530,6 @@ fn enrollment_authority(
     }
 }
 
-impl Client<FsStorage> {
-    async fn local_diff_basis(
-        &self,
-        path: PathBuf,
-    ) -> Result<(Option<u32>, LocalChunkBasis), ClientError> {
-        let storage = Arc::clone(&self.storage);
-        tokio::task::spawn_blocking(move || {
-            storage
-                .item_for_path(&path)
-                .map(|item| {
-                    (
-                        Some(item.metadata.revision),
-                        LocalChunkBasis::new(item.chunks.iter().map(|chunk| chunk.hash).collect()),
-                    )
-                })
-                .unwrap_or_default()
-        })
-        .await
-        .map_err(|_| ClientError::StorageWorker)
-    }
-
-    async fn sync_transfer(
-        &mut self,
-        requested_artifact_id: String,
-        target: ItemMetadata,
-        destination: PathBuf,
-        from: LocalChunkBasis,
-    ) -> Result<Item, ClientError> {
-        let activation = LocalActivationMetadata::from(&target);
-        let t0 = Instant::now();
-        let prepared = self
-            .server
-            .prepare_sync_artifact_expected(requested_artifact_id, target, from)
-            .await?;
-        let manifest_chunk_count = prepared.chunks().len();
-        let local_basis_count = prepared.local_hashes().len();
-        let manifest = prepared.manifest().clone();
-        let chunk_infos = prepared.chunks().to_vec();
-        let local_hashes = prepared.local_hashes().to_vec();
-        let storage = Arc::clone(&self.storage);
-        // One decoded batch may wait while one is written. Combined with the
-        // transport batch limit this keeps handoff memory bounded without
-        // forcing disk I/O onto the async network task.
-        let (sender, mut receiver) = mpsc::channel::<ReceivedChunkBatch>(1);
-        let ingest_worker = tokio::task::spawn_blocking(move || {
-            let mut ingest = storage.begin_sync_ingest(
-                activation.name,
-                destination,
-                activation.revision,
-                activation.description,
-                manifest,
-                chunk_infos,
-                local_hashes,
-            )?;
-            while let Some(batch) = receiver.blocking_recv() {
-                for (index, chunk) in batch.into_chunks() {
-                    ingest.push_chunk(index, &chunk)?;
-                }
-            }
-            let received_chunk_count = ingest.received_chunks();
-            let payload_bytes = ingest.received_bytes();
-            let activation_started = Instant::now();
-            let item = ingest.finish()?;
-            Ok::<_, distd_core::error::Error>((
-                item,
-                received_chunk_count,
-                payload_bytes,
-                activation_started.elapsed(),
-            ))
-        });
-
-        let transfer_result = prepared.transfer_into(sender).await;
-        let network_elapsed = t0.elapsed();
-        let storage_result = ingest_worker
-            .await
-            .map_err(|_| ClientError::StorageWorker)?;
-        let wire_bytes = match transfer_result {
-            Ok(wire_bytes) => wire_bytes,
-            Err(error) => {
-                if matches!(error, crate::error::ServerRequest::StorageIngestClosed) {
-                    if let Err(storage_error) = storage_result {
-                        return Err(ClientError::Core(storage_error));
-                    }
-                }
-                return Err(ClientError::ServerRequest(error));
-            }
-        };
-        let (item, received_chunk_count, payload_bytes, store_elapsed) =
-            storage_result.map_err(ClientError::Core)?;
-
-        tracing::info!(
-            "distd_sync_local_basis_chunks={} distd_sync_manifest_chunks={} distd_sync_wire_bytes={wire_bytes} distd_sync_payload_bytes={payload_bytes} distd_sync_received_chunks={} distd_network_ms={} distd_store_ms={}",
-            local_basis_count,
-            manifest_chunk_count,
-            received_chunk_count,
-            network_elapsed.as_millis(),
-            store_elapsed.as_millis(),
-        );
-
-        Ok(item)
-    }
-
-    pub async fn get(&mut self, target: &Path, path: &Path) -> Result<Item, ClientError> {
-        tracing::debug!("sync: {target:?} {path:?}");
-        // Look up by artifact_id (target path string used as artifact_id)
-        let target_str = target.to_string_lossy().to_string();
-        let item_metadata = self
-            .server
-            .metadata_item(&target_str)
-            .await
-            .ok_or(ClientError::FileNotFound(target_str.clone()))?;
-
-        self.get_expected(target_str, item_metadata, path).await
-    }
-
-    /// The expected catalog snapshot fixes the requested version before any
-    /// payload transfer. Used by authenticated embedded sessions as well.
-    pub(crate) async fn get_expected(
-        &mut self,
-        target_str: String,
-        item_metadata: ItemMetadata,
-        path: &Path,
-    ) -> Result<Item, ClientError> {
-        let resolved_path = self.storage.path(path).map_err(ClientError::Core)?;
-        let storage = Arc::clone(&self.storage);
-        let lookup_path = resolved_path.clone();
-        let cached = tokio::task::spawn_blocking(move || storage.item_for_path(&lookup_path))
-            .await
-            .map_err(|_| ClientError::StorageWorker)?;
-        if let Some(cached) = cached.filter(|item| {
-            item.metadata.artifact_id == item_metadata.artifact_id
-                && item.metadata.revision == item_metadata.revision
-        }) {
-            // Reuse is still a fresh authenticated operation: publisher policy
-            // and durable rollback checks must precede trusting local metadata.
-            let (manifest, chunks) = self
-                .server
-                .verify_manifest_only(target_str, item_metadata.clone())
-                .await?;
-            if cached.manifest != manifest
-                || cached.chunks != chunks
-                || cached.metadata.root != item_metadata.root
-            {
-                return Err(ClientError::CachedRevisionMismatch);
-            }
-            let storage = Arc::clone(&self.storage);
-            return tokio::task::spawn_blocking(move || {
-                storage.verify_committed_revision(&cached)?;
-                Ok(cached)
-            })
-            .await
-            .map_err(|_| ClientError::StorageWorker)?;
-        }
-        let (_, from) = self.local_diff_basis(resolved_path).await?;
-
-        tracing::info!(
-            "Fetching item '{}' at '{}' (local chunks: {})",
-            item_metadata.name,
-            item_metadata.path.to_string_lossy(),
-            from.len()
-        );
-        let now = Instant::now();
-
-        let item = self
-            .sync_transfer(target_str, item_metadata, path.to_path_buf(), from)
-            .await?;
-
-        tracing::info!(
-            "Got {} v{}, {} bytes after {:.4}s",
-            item.metadata.name,
-            item.metadata.revision,
-            item.size(),
-            now.elapsed().as_secs_f32()
-        );
-
-        Ok(item)
-    }
-
-    /// Activate `target` at `path` from its verified manifest alone, without fetching payload.
-    ///
-    /// Publisher and rollback verification run exactly as for [`Self::get`]. The revision is
-    /// recorded and projected into a `composefs` EROFS image whose files redirect into the CAS
-    /// blob store, where contents are hydrated later on demand.
-    pub async fn get_lazy(&self, target: &Path, path: &Path) -> Result<LazyRevision, ClientError> {
-        let target_str = target.to_string_lossy().to_string();
-        let item_metadata = self
-            .server
-            .metadata_item(&target_str)
-            .await
-            .ok_or(ClientError::FileNotFound(target_str.clone()))?;
-        let activation = LocalActivationMetadata::from(&item_metadata);
-        let now = Instant::now();
-
-        let (manifest, chunks) = self
-            .server
-            .verify_manifest_only(target_str, item_metadata)
-            .await?;
-        let storage = Arc::clone(&self.storage);
-        let destination = path.to_path_buf();
-        let lazy = tokio::task::spawn_blocking(move || {
-            storage.activate_lazy_revision(
-                activation.name,
-                &destination,
-                activation.revision,
-                activation.description,
-                &manifest,
-                &chunks,
-            )
-        })
-        .await
-        .map_err(|_| ClientError::StorageWorker)?
-        .map_err(ClientError::Core)?;
-
-        tracing::info!(
-            "Lazily activated {} v{} ({} files, {} bytes) after {:.4}s; overlay lowerdir <erofs mount>:{}",
-            lazy.item.metadata.name,
-            lazy.item.metadata.revision,
-            lazy.image.files.len(),
-            lazy.item.size(),
-            now.elapsed().as_secs_f32(),
-            self.storage.cas_blobs_root().display(),
-        );
-
-        Ok(lazy)
-    }
-
-    async fn update(
-        &mut self,
-        requested_artifact_id: &str,
-        new_item_metadata: &ItemMetadata,
-        destination: &Path,
-    ) -> Result<Item, ClientError> {
-        tracing::info!(
-            "Updating item '{}' at '{}'",
-            new_item_metadata.name,
-            new_item_metadata.path.to_string_lossy()
-        );
-        let now = Instant::now();
-
-        let local_path = self.storage.path(destination).map_err(ClientError::Core)?;
-        let (from_version, from) = self.local_diff_basis(local_path).await?;
-
-        tracing::info!(
-            "Requesting revision {} from local revision {:?} with {} known chunks",
-            new_item_metadata.revision,
-            from_version,
-            from.len()
-        );
-
-        let item = self
-            .sync_transfer(
-                requested_artifact_id.to_owned(),
-                new_item_metadata.clone(),
-                destination.to_path_buf(),
-                from,
-            )
-            .await?;
-
-        tracing::info!(
-            "Got {} v{}, {} bytes after {:.4}s",
-            item.metadata.name,
-            item.metadata.revision,
-            item.size(),
-            now.elapsed().as_secs_f32()
-        );
-
-        Ok(item)
-    }
-
-    /// Main client loop
-    pub async fn client_loop(mut self) -> Result<(), ClientError> {
-        tokio::spawn(self.server.clone().fetch_loop());
-
-        let mut latest: HashMap<String, Hash> = HashMap::default();
-
-        loop {
-            tokio::time::sleep(self.server.timeout).await;
-            for path in &self.settings.client.sync.clone() {
-                let artifact_id = path.to_string_lossy().to_string();
-                let item = self.server.metadata_item(&artifact_id).await;
-                if latest.get(&artifact_id) == item.as_ref().map(|item| &item.root.hash) {
-                    continue;
-                }
-
-                tracing::debug!("Syncing '{artifact_id}'");
-                let old_item = item.ok_or(ClientError::Storage)?;
-                let item = self.update(&artifact_id, &old_item, path).await?;
-                latest.insert(artifact_id, *item.root());
-            }
-        }
-    }
-}
-
 struct LocalActivationMetadata {
     name: String,
     revision: u32,
@@ -531,7 +548,7 @@ impl From<&ItemMetadata> for LocalActivationMetadata {
 
 #[cfg(test)]
 async fn commit_sync_storage(
-    storage: Arc<FsStorage>,
+    storage: ClientStore,
     activation: LocalActivationMetadata,
     destination: PathBuf,
     manifest: Manifest,
@@ -540,25 +557,52 @@ async fn commit_sync_storage(
     received_chunks: Vec<ReceivedChunk>,
 ) -> Result<Item, ClientError> {
     tokio::task::spawn_blocking(move || {
-        storage.receive_sync_item_shared(
+        let mut ingest = storage.begin_sync_ingest(
             activation.name,
             destination,
             activation.revision,
             activation.description,
-            &manifest,
-            &chunk_infos,
-            &from,
-            received_chunks,
-        )
+            manifest,
+            chunk_infos.clone(),
+            from,
+        )?;
+        let allowed: std::collections::HashSet<Hash> =
+            ingest_basis_set(&chunk_infos, &received_chunks);
+        let mut next_rx = 0usize;
+        for (idx, info) in chunk_infos.iter().enumerate() {
+            if info.size == 0 || !allowed.contains(&info.hash) {
+                continue;
+            }
+            if next_rx < received_chunks.len() && received_chunks[next_rx].len() as u64 == info.size
+            {
+                let candidate = &received_chunks[next_rx];
+                if distd_core::hash::hash(candidate.as_ref()) == info.hash {
+                    ingest.push_chunk(u32::try_from(idx).unwrap(), candidate)?;
+                    next_rx += 1;
+                }
+            }
+        }
+        ingest.finish()
     })
     .await?
     .map_err(ClientError::from)
 }
 
-pub mod cli {
-    use std::{env, path::PathBuf, str::FromStr};
+#[cfg(test)]
+fn ingest_basis_set(
+    _chunk_infos: &[ChunkInfo],
+    received_chunks: &[ReceivedChunk],
+) -> std::collections::HashSet<Hash> {
+    received_chunks
+        .iter()
+        .map(|c| distd_core::hash::hash(c.as_ref()))
+        .collect()
+}
 
-    use distd_core::chunk_storage::fs_storage::FsStorage;
+pub mod cli {
+    use std::{path::PathBuf, str::FromStr};
+
+    use distd_store::client_store::ClientStore;
 
     use crate::client::Client;
     use crate::error::Client as ClientError;
@@ -571,7 +615,6 @@ pub mod cli {
         tracing_subscriber::fmt()
             .with_target(true)
             .with_writer(std::io::stderr)
-            //.compact()
             .with_max_level(tracing::Level::from_str(&settings.log.level).unwrap())
             .init();
 
@@ -588,8 +631,8 @@ pub mod cli {
 
         let Ok(storage_root) = PathBuf::from_str(&settings.fsstorage.root);
         tracing::trace!("Storage root: {}", storage_root.to_string_lossy());
-        let storage = tokio::task::spawn_blocking(move || FsStorage::new(storage_root)).await??;
-        //let storage = HashMapStorage::default(); // use this for benchmarking in order to avoid potential fs-related bottlenecks
+        let storage =
+            tokio::task::spawn_blocking(move || ClientStore::open(storage_root)).await??;
         tracing::trace!("Client storage initialized");
         let client = Client::new(storage, settings, state).await?;
         tracing::trace!("Client initialized");
@@ -597,7 +640,6 @@ pub mod cli {
         match cmd.as_str() {
             "start" => client.client_loop().await,
             "get" => get(client, &cmd_args[..]).await,
-            // TODO add "sync: to explicitly request syncing of items subscripted to?
             "publish" => todo!(),
             "subscribe" => todo!(),
             _ => {
@@ -608,7 +650,7 @@ pub mod cli {
         .inspect_err(|e| tracing::error!("Fatal: {e}"))
     }
 
-    async fn get(mut client: Client<FsStorage>, args: &[String]) -> Result<(), ClientError> {
+    async fn get(mut client: Client, args: &[String]) -> Result<(), ClientError> {
         let (lazy, positional) = match args.split_first() {
             Some((flag, rest)) if flag == "--lazy" => (true, rest),
             _ => (false, args),
@@ -840,23 +882,16 @@ mod trust_tests {
 }
 
 #[cfg(test)]
-mod chunk_cache_tests {
-    use std::{
-        io::Read,
-        path::{Path, PathBuf},
-        sync::Arc,
-    };
+mod client_store_sync_tests {
+    use std::path::{Path, PathBuf};
 
     use distd_core::{
-        chunk_storage::{
-            fs_storage::{FsStorage, FsStorageCacheConfig},
-            hashmap_storage::HashMapStorage,
-            ChunkStorage, ReceivedChunk,
-        },
+        chunk_storage::{hashmap_storage::HashMapStorage, ChunkStorage, ReceivedChunk},
         chunks::{ChunkAlgorithm, CHUNK_SIZE},
         hash::Hash,
         item::Item,
     };
+    use distd_store::client_store::{open_working_file, ClientStore};
 
     use super::{commit_sync_storage, LocalActivationMetadata};
 
@@ -878,38 +913,11 @@ mod chunk_cache_tests {
         .with_artifact_id("cache-ceiling".to_string())
     }
 
-    fn assert_empty_bounded_cache(storage: &FsStorage) {
-        let stats = storage.chunk_cache_stats();
-        assert_eq!(stats.max_bytes, 1);
-        assert_eq!(stats.current_bytes, 0);
-        assert_eq!(stats.peak_bytes, 0);
-        assert_eq!(stats.retained_entries, 0);
-        assert_eq!(stats.recency_entries, 0);
-        assert_eq!(stats.shared_backings, 0);
-        assert_eq!(stats.shared_cached_views, 0);
-        assert!(stats.invariants_hold);
-    }
-
-    fn read_all(mut file: std::fs::File) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes).unwrap();
-        bytes
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn production_sync_commit_respects_one_byte_cache_with_shared_bulk_views() {
+    async fn production_sync_commit_handles_shared_bulk_views_delta_and_restart() {
         let temporary = tempfile::tempdir().unwrap();
         let destination = temporary.path().join("cache-ceiling.bin");
-        let storage = Arc::new(
-            FsStorage::with_cache_config(
-                temporary.path().to_path_buf(),
-                FsStorageCacheConfig {
-                    max_chunk_bytes: 1,
-                    max_tree_entries: 1,
-                },
-            )
-            .unwrap(),
-        );
+        let storage = ClientStore::open(temporary.path()).unwrap();
         let source = HashMapStorage::default();
 
         let initial_bytes = (0..CHUNK_SIZE * 2)
@@ -923,7 +931,7 @@ mod chunk_cache_tests {
             initial_bulk.slice(CHUNK_SIZE..initial_bytes.len()),
         ];
         let first = commit_sync_storage(
-            Arc::clone(&storage),
+            storage.clone(),
             LocalActivationMetadata::from(&initial.metadata),
             destination.clone(),
             initial.manifest.clone(),
@@ -935,7 +943,6 @@ mod chunk_cache_tests {
         .unwrap();
         assert_eq!(first.metadata.root, initial.metadata.root);
         assert_eq!(held_initial_bulk.as_ref(), initial_bytes);
-        assert_empty_bounded_cache(&storage);
 
         let mut changed_bytes = initial_bytes.clone();
         for (offset, byte) in changed_bytes[CHUNK_SIZE..].iter_mut().enumerate() {
@@ -950,7 +957,7 @@ mod chunk_cache_tests {
             .map(|chunk| chunk.hash)
             .collect::<Vec<Hash>>();
         let second = commit_sync_storage(
-            Arc::clone(&storage),
+            storage.clone(),
             LocalActivationMetadata::from(&changed.metadata),
             destination.clone(),
             changed.manifest.clone(),
@@ -962,37 +969,33 @@ mod chunk_cache_tests {
         .unwrap();
         assert_eq!(second.metadata.root, changed.metadata.root);
         assert_eq!(held_changed_bulk.as_ref(), &changed_bytes[CHUNK_SIZE..]);
-        assert_empty_bounded_cache(&storage);
 
-        let active = storage
-            .open_active_revision(&destination)
-            .unwrap()
-            .expect("changed revision is active");
-        assert_eq!(read_all(active.open_file().unwrap()), changed_bytes);
-        drop(active);
-        drop(storage);
-
-        let reopened = FsStorage::with_cache_config(
-            temporary.path().to_path_buf(),
-            FsStorageCacheConfig {
-                max_chunk_bytes: 1,
-                max_tree_entries: 1,
-            },
+        let working_path = storage.path(&destination).unwrap();
+        let mut read_back = Vec::new();
+        std::io::Read::read_to_end(
+            &mut open_working_file(&working_path).unwrap(),
+            &mut read_back,
         )
         .unwrap();
-        let active = reopened
-            .open_active_revision(&destination)
+        assert_eq!(read_back, changed_bytes);
+        drop(storage);
+
+        let reopened = ClientStore::open(temporary.path()).unwrap();
+        let (active_item, active_gen) = reopened
+            .active_for_path(&destination)
             .unwrap()
             .expect("changed revision survives restart");
-        assert_eq!(active.item().metadata.root, changed.metadata.root);
-        assert_eq!(read_all(active.open_file().unwrap()), changed_bytes);
-        assert_empty_bounded_cache(&reopened);
+        assert_eq!(active_item.metadata.root, changed.metadata.root);
+        reopened
+            .verify_generation_revision(&active_gen, &active_item)
+            .unwrap();
+        assert_eq!(std::fs::read(&working_path).unwrap(), changed_bytes);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn remote_deployment_hint_cannot_select_activation_destination() {
         let temporary = tempfile::tempdir().unwrap();
-        let storage = Arc::new(FsStorage::new(temporary.path().to_path_buf()).unwrap());
+        let storage = ClientStore::open(temporary.path()).unwrap();
         let source = HashMapStorage::default();
         let payload = vec![41u8; CHUNK_SIZE];
         let mut remote = prepared_revision(&source, Path::new("server-hint.bin"), 1, &payload);
@@ -1004,7 +1007,7 @@ mod chunk_cache_tests {
         remote.metadata.path = escaped.clone();
 
         let item = commit_sync_storage(
-            Arc::clone(&storage),
+            storage,
             LocalActivationMetadata::from(&remote.metadata),
             PathBuf::from("managed.bin"),
             remote.manifest.clone(),
