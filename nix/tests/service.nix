@@ -32,12 +32,24 @@ in {
         chmod 600 /run/distd-test/*
       '';
     };
+    # Preload virtio_console in stage 1 and trim unused boot work (Nix DB import,
+    # DHCP timeout, GUI/USB devices, writable-store overlay) so non-KVM aarch64 CI
+    # runners reliably start backdoor.service well within connect()'s 300s limit.
+    boot.initrd.kernelModules = [ "virtio_console" ];
+    nix.enable = false;
+    documentation.enable = false;
+    networking.useDHCP = false;
     environment.systemPackages = [ distd.client distd.testSupport pkgs.curl pkgs.b3sum pkgs.python3 ];
-    virtualisation.memorySize = 1024;
-    virtualisation.cores = 1;
-    virtualisation.qemu.options = lib.optionals pkgs.stdenv.hostPlatform.isAarch64 [
-      "-cpu cortex-a72"
-    ];
+    virtualisation = {
+      memorySize = 1024;
+      cores = 2;
+      graphics = false;
+      vlans = [ ];
+      writableStore = false;
+      qemu.options = lib.optionals pkgs.stdenv.hostPlatform.isAarch64 [
+        "-cpu cortex-a72"
+      ];
+    };
   };
   testScript = ''
     start_all()
