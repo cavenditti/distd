@@ -32,10 +32,19 @@ in {
         chmod 600 /run/distd-test/*
       '';
     };
-    # Preload virtio_console in stage 1 and trim unused boot work (Nix DB import,
-    # DHCP timeout, GUI/USB devices, writable-store overlay) so non-KVM aarch64 CI
-    # runners reliably start backdoor.service well within connect()'s 300s limit.
+    # Bypass systemd-udevd coldplug .device gating for backdoor.service (under
+    # non-KVM aarch64 TCG + virtiofs, stage-2 udevd rule loading can drop tty
+    # coldplug uevents and leave dev-hvc0.device pending past connect()'s 300s
+    # timeout even though virtio_console/pl011 already exist in devtmpfs) and
+    # trim unused VM boot work.
     boot.initrd.kernelModules = [ "virtio_console" ];
+    systemd.services.backdoor = {
+      requires = lib.mkForce [ ];
+      after = lib.mkForce [ "basic.target" ];
+      serviceConfig.ExecStartPre = pkgs.writeShellScript "wait-backdoor-devs" ''
+        while [ ! -c /dev/hvc0 ]; do sleep 0.1; done
+      '';
+    };
     nix.enable = false;
     documentation.enable = false;
     networking.useDHCP = false;
